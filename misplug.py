@@ -398,7 +398,7 @@ def stacked_connectors(host, mod):
     return {frozenset(p.layer for p in side) for side in (host, mod)} == {frozenset([1]), frozenset([2])}
 
 
-def analyse(host, mod, max_shift=1, *, roles=None, required=(), face=None, reference=()):
+def analyse(host, mod, max_shift=1, *, roles=None, required=(), face=None, reference=(), turn=None):
     """返回 (参考插法, [(等级, 名称, 姿态, 问题)] 插错方式, 最多同时对上的脚数)。"""
     all_poses, pitch = poses(host, mod, max_shift, include_faces=face is not None)
     if not all_poses:
@@ -407,6 +407,7 @@ def analyse(host, mod, max_shift=1, *, roles=None, required=(), face=None, refer
     judged = [(p, judge(p, roles, required)) for p in all_poses]
     wanted = set(required) | set(reference)
     options = [item for item in judged if len(item[0].pairs) == full
+               and (turn is None or abs(item[0].turn - 1j ** (turn // 90)) < 0.05)
                and (face is None or item[0].flip == face) and wanted <= pair_ids(item[0].pairs)]
     if not options:
         return None, [], full
@@ -532,11 +533,14 @@ def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=()):
     return chosen, simulation, search
 
 
-def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, cut=(), reference=(), reference_face=None):
+def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=None, cut=(),
+            reference=(), reference_face=None):
     """检查一遍。结论供命令行、网页报告和测试共用。"""
+    if turn is not None and (not face or turn not in (0, 90, 180, 270)):
+        raise InputError('--turn 需要同时指定 --face，角度可选 0、90、180、270')
     r = SimpleNamespace(code=2, status='no_fit', pose=None, pose_label='候选姿态', issues=[], notes=[], wrong=[],
                         summary='', keys=[], advice=[], host=host, mod=mod, cut=list(cut), max_shift=max_shift,
-                        explicit=bool(required or face), face=face, ambiguous=False,
+                        explicit=bool(required or face), face=face, turn=turn, ambiguous=False,
                         model_keys=bool(cut or any(p.keyed for p in host)), simulated=None,
                         search=None)
     r.expected = tuple(f'{h[0]}.{h[1]}={m[0]}.{m[1]}' for h, m in required)
@@ -546,7 +550,7 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, cut=(
         flip = reference_face
     anchors = set(required)
     constrained = anchors | set(reference)
-    criteria = dict(required=anchors, face=flip, reference=reference)
+    criteria = dict(required=anchors, face=flip, reference=reference, turn=turn)
     best, _, full = analyse(host, mod, max_shift, roles=roles, **criteria)
     if best:
         roles = infer(best[0].pairs, roles)
@@ -562,7 +566,7 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, cut=(
         return r
     if not best:
         r.status = 'incompatible'
-        r.head = '找不到满足指定方向和脚对的完整插法，请核对 --expect、--face 和针距。'
+        r.head = '找不到满足指定方向和脚对的完整插法，请核对 --expect、--face、--turn 和针距。'
         return r
     (r.pose, r.issues), wrong, _ = analyse(host, mod, max_shift, roles=roles, **criteria)
     level = worst(r.issues)
@@ -572,6 +576,7 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, cut=(
         r.notes.append('另一面配对更接近预期，请检查模块脚位是否画成镜像。')
     stacked = not required and flip is None and stacked_connectors(host, mod)
     alternatives = [lv for lv, _, p, issues in wrong if len(p.pairs) == full and (flip is None or p.flip == flip)
+                    and (turn is None or abs(p.turn - 1j ** (turn // 90)) < 0.05)
                     and (not stacked or p.flip == r.pose.flip) and constrained <= pair_ids(p.pairs)
                     and (required or (lv, len(issues)) == (level, len(r.issues)))]
     r.ambiguous = bool(alternatives)
@@ -588,6 +593,8 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, cut=(
     r.pose_label = ('候选姿态' if r.ambiguous else '预期插法' if r.explicit or reference else '推定插法')
     header = '参考插法存在严重冲突' if r.status == 'incompatible' else r.pose_label
     r.head = f'{header}：模块{"背面朝上" if r.pose.flip else "正面朝上"}，{full}/{need} 脚对上'
+    angle = round(math.degrees(cmath.phase(r.pose.turn)), 1) % 360
+    r.head += f'，相对输入坐标旋转 {angle:g}°' + ('（指定）' if turn is not None else '（推定）')
     if r.status == 'incompatible':
         return r
 
@@ -915,6 +922,8 @@ def main(argv=None):
     ap.add_argument('--expect', action='append', default=[], metavar='主板脚=模块脚',
                     help='指定必须配对的引脚，如 J2.1=J1.2，可重复')
     ap.add_argument('--face', choices=('front', 'back'), help='指定模块正面或背面朝上')
+    ap.add_argument('--turn', type=int, choices=(0, 90, 180, 270),
+                    help='与 --face 同用，锁定参考装配角度。背面先反转 y，再相对输入坐标逆时针旋转')
     ap.add_argument('--max-shift', type=int, default=1, help='最多考虑错几个针距，默认 1')
     ap.add_argument('--html', type=Path, metavar='文件', help='生成检查报告，可包含写回前后两阶段')
     ap.add_argument('--fix', type=Path, metavar='目录', help='通过嘉立创EDA 将防呆方案写入工程副本并复查')
@@ -934,7 +943,7 @@ def main(argv=None):
     host = read(args.host)
     mod = read(args.module) if args.module else host
     criteria = dict(max_shift=args.max_shift, roles=parse_roles(args.role, host, mod),
-                    required=parse_expected(args.expect, host, mod), face=args.face)
+                    required=parse_expected(args.expect, host, mod), face=args.face, turn=args.turn)
     result = check_boards(host, mod, criteria)
     print_result(result)
     after, changes = None, ()

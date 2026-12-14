@@ -249,6 +249,12 @@ def faults(mod):
 
 
 def test_injected_faults_are_found():
+    for setup in ({}, {'face': 'front', 'turn': 0}):
+        print('   固定正面 0°' if setup else '   自动推定')
+        check_injected_faults(setup)
+
+
+def check_injected_faults(setup):
     total, missed = Counter(), Counter()
     for a, b, roles in ((f'{BASE}@J2', f'{MCU2}@J1', {}), (f'{BASE}@J6', f'{CASES}/oled_gnd.csv', {}),
                         (f'{BASE}@J3,J4', f'{CASES}/a4988.csv', {'VMOT': ('PWR', 12), 'VDD': ('PWR', 3.3)})):
@@ -257,7 +263,7 @@ def test_injected_faults_are_found():
         def check(pins):
             misplug.ROLES.clear()
             misplug.ROLES.update(roles)
-            r = examine(host, pins)
+            r = examine(host, pins, **setup)
             return r, {re.sub(r'\S+\.\S+ ', '', note) for note in r.notes + ([] if r.pose else [r.head])}
 
         def wired(pins):
@@ -274,7 +280,29 @@ def test_injected_faults_are_found():
     n, found = sum(total.values()), sum(total.values()) - sum(missed.values())
     print(f'   注入 {n} 处错误，检出 {found} 处（{found / n:.1%}）：'
           + '，'.join(f'{k} {total[k] - missed[k]}/{total[k]}' for k in total))
-    assert n > 400 and found / n >= 0.99
+    assert n == 550 and found >= (550 if setup else 548)
+
+
+def test_rotation_locks_only_reference():
+    row = header('GND', '5V', 'SDA')
+    turned = [p._replace(at=p.at * -1j) for p in row]
+    assert examine(row, turned, face='front', turn=0).pose is None
+    r = examine(row, turned, face='front', turn=90)
+    assert r.pose and not r.issues and any(name == '转 180°' for _, name, *_ in r.wrong)
+    assert examine(row, turned, face='front', turn=270).code == 2
+    for refs, file, kind in (('J6', 'oled_gnd', '镜像'), ('J3,J4', 'a4988', '整排倒序')):
+        host, mod = read(f'{BASE}@{refs}'), read(f'{CASES}/{file}.csv')
+        faulty = next(p for k, p in faults(mod) if k == kind and examine(host, p).pose.turn.real < -0.99)
+        automatic = examine(host, faulty)
+        locked = examine(host, faulty, face='front', turn=0)
+        assert automatic.code == 1 and '180°（推定）' in automatic.head
+        assert locked.code == 2 and '0°（指定）' in locked.head and not locked.keys
+    try:
+        run(f'{BASE}@J2', '--turn', '0')
+    except misplug.InputError as ex:
+        assert '--face' in str(ex)
+    else:
+        raise AssertionError('指定角度必须同时明确朝上面')
 
 
 def test_strapped_pins_are_not_power():

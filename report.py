@@ -162,6 +162,8 @@ def result(r, heading='h2'):
     if r.face:
         face = '模块正面朝上' if r.face == 'front' else '模块背面朝上'
         constraints.append(f'朝向 {face}')
+    if r.turn is not None:
+        constraints.append(f'参考角度 {r.turn}°')
     if r.expected:
         constraints.append('预期脚对 ' + '、'.join(r.expected))
     reference = '<p class="mute">装配约束　' + escape(' · '.join(constraints)) + '</p>' if constraints else ''
