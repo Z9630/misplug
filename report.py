@@ -124,9 +124,13 @@ def card(r, lv, what, pose, issues):
     if remaining:
         items = ''.join(f'<li>{LABEL[i.level]} · {escape(i.text)}</li>' for i in remaining)
         more = f'<details class="issues"><summary>其余 {len(remaining)} 项</summary><ul>{items}</ul></details>'
+    holes = {h for h, _ in r.keys}
+    cuts = {m for _, m in r.keys}
+    stops = [f'堵住 {h.ref}.{h.num} 会挡住 {m.ref}.{m.num}' for h, m in pose.pairs if h in holes and m not in cuts]
+    barrier = f'<p class="mute">按建议装配后，{escape("，".join(stops))}。</p>' if stops else ''
     return (f'<figure class="lv{lv}">{picture(r, pose, 16, [l for i in top for l in i.pairs] if lv >= UNSURE else ())}'
             f'<figcaption><b>{ICON[lv]} {LABEL[lv]}</b>　{escape(what)}'
-            f'<p>{escape(top[0].text) if top else ""}</p>{more}</figcaption></figure>')
+            f'<p>{escape(top[0].text) if top else ""}</p>{barrier}{more}</figcaption></figure>')
 
 
 def risks(r):
@@ -178,7 +182,9 @@ def result(r, heading='h2'):
                     + (f'<span>{key_legend}</span>' if key_legend else '')
                     + f'</div>{picture(r, r.pose, 28, [link for issue in r.issues for link in issue.pairs], ICON[lv if r.code == 2 else UNSURE])}</div>')
     shown, mild = [w for w in r.wrong if w[0] >= UNSURE], [w for w in r.wrong if w[0] < UNSURE]
-    if r.pose:
+    if r.pose and r.status == 'incompatible':
+        body.append('<p class="mute">参考接线存在严重冲突，本次仅展示该接线，未列出其他候选姿态。</p>')
+    elif r.pose:
         count = sum(level == BURN for level, *_ in r.wrong)
         summary = f'共 {len(r.wrong)} 种，其中 {count} 种存在高风险。'
         if shown:
@@ -216,6 +222,8 @@ def result(r, heading='h2'):
 def fix_summary(before, after, changes):
     rows = []
     descriptions = ['工程副本写入防呆属性与 KEY 丝印。']
+    if after.code:
+        descriptions.insert(0, '复查仍需人工确认，请查看下方「写回后复查」。')
     for change in changes:
         initial, checked = change['before'], change['after']
         drc = f'{initial} → {checked}' if initial is not None else '引脚表'

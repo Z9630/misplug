@@ -115,7 +115,8 @@ def test_roles():
 def test_keying_really_blocks_the_burning_poses():
     pins = header('GND', '3V3', 'SDA', '', '5V')
     best, wrong, _ = analyse(pins, pins)
-    [(h, _)] = keying(best[0], wrong)
+    [(h, _)], simulation, stats = keying(pins, pins, best, wrong)
+    assert simulation[1] == 0 and stats['tested'] == stats['verified'] == 1
     assert h.num == '4' and any(lv == BURN for lv, *_ in wrong)
     # 不用 keying 自己的算法复核：真的去掉那根针、堵上那个孔，再数一遍还剩几种
     left = [p for lv, _, p, _ in wrong if lv == BURN
@@ -127,14 +128,28 @@ def test_keying_retains_required_pairs_and_a_recheckable_pose():
     host, mod = header('', '', 'GND'), header('GND', '3V3', '3V3')
     best, wrong, _ = analyse(host, mod)
     expected, _ = best
-    keys = keying(expected, wrong)
+    keys, simulation, _ = keying(host, mod, best, wrong)
     assert len(keys) == 1
-    assert keying(expected, wrong, required=expected.pairs) == []
+    assert simulation[1] == 1   # 仍有风险，不能把部分改善当成全部消除
+    assert keying(host, mod, best, wrong, required=misplug.pair_ids(expected.pairs))[0] == []
 
     fixed_host, fixed_mod, verified = misplug.keyed_pose(host, mod, expected, keys)
     assert len(fixed_mod) == 2 and sum(p.keyed for p in fixed_host) == 1
     assert verified.flip == expected.flip and set(verified.pairs) == set(expected.pairs) - set(keys)
     assert misplug.keyed_pose(host, mod, expected, expected.pairs[:2])[-1] is None
+
+
+def test_keying_replays_offsets_even_if_full_reverse_is_blocked():
+    pins = header('GND', '', '5V', 'GND')
+    best, wrong, _ = analyse(pins, pins)
+    # 只堵 2 号并剪去 2 号，反向错一位仍会把 3 号和 1 号接反。
+    keep = misplug.pair_ids((best[0].pairs[0], best[0].pairs[3]))
+    keys, simulation, stats = keying(pins, pins, best, wrong, required=keep)
+    assert len(keys) == 1 and simulation[1] == 1 and stats['tested'] == 1
+    host, mod, _ = misplug.keyed_pose(pins, pins, best[0], keys)
+    assert frozenset([(pins[0], pins[2]), (pins[2], pins[0])]) in brute_force(host, mod)
+    keys, simulation, stats = keying(pins, pins, best, wrong)
+    assert len(keys) == 1 and simulation[1] == 1 and stats['tested'] == 5
 
 
 def brute_force(host, mod):
@@ -151,12 +166,20 @@ def brute_force(host, mod):
             for dx in size:
                 for dy in size:
                     pairs = [(holes[x + dx, y + dy], p) for x, y, p in turned if (x + dx, y + dy) in holes]
-                    if len(pairs) > 1 and not any(h.keyed for h, _ in pairs):
+                    if len(pairs) > 1:
                         hits[dx, dy] = frozenset(pairs)
             found[mirror, a, b] = hits
+    def clear(pairs):
+        return not any(h.keyed for h, _ in pairs)
+    sizes = [len(v) for hits in found.values() for v in hits.values() if clear(v)]
+    if not sizes:
+        return set()
     full = max(len(v) for hits in found.values() for v in hits.values())
+    deepest = max(sizes)
+    def seat(pairs):
+        return len(pairs) == full or (len(pairs) == deepest and clear(pairs))
     return {v for hits in found.values() for (dx, dy), v in hits.items()
-            if any(len(hits.get((dx + i, dy + j), ())) == full for i, j in ((0, 0), (0, 1), (1, 0), (0, -1), (-1, 0)))}
+            if clear(v) and any(seat(hits.get((dx + i, dy + j), ())) for i, j in ((0, 0), (0, 1), (1, 0), (0, -1), (-1, 0)))}
 
 
 def test_no_pose_is_missed():
@@ -167,6 +190,35 @@ def test_no_pose_is_missed():
         assert got == want and len(got) > 5, (a, b, len(got), len(want))
         host = [p._replace(keyed=p.num == '2') for p in host]            # 堵一个孔再比一次
         assert {frozenset(p.pairs) for p in poses(host, mod)[0]} == brute_force(host, mod)
+
+
+def test_demo_keys_block_each_original_burn_and_preserve_reference():
+    import report
+    anchors = {(('J2', '1'), ('J1', '2')), (('J2', '12'), ('J1', '11'))}
+    for refs, source, count, kept, options, stop in (
+            ('J2', f'{MCU2}@J1', 14, 10, dict(face='front', required=anchors), '堵住 J2.7 会挡住 J1.5'),
+            ('J3,J4', f'{CASES}/a4988.csv', 10, 15, dict(roles={'VMOT': ('PWR', 12), 'VDD': ('PWR', 3.3)}),
+             '堵住 J4.2 会挡住 a4988.L7')):
+        host, mod = read(f'{BASE}@{refs}'), read(source)
+        r = examine(host, mod, **options)
+        assert misplug.burn_count(r.wrong) == count and r.simulated[1] == 0
+        holes, cuts = map(set, zip(*r.keys))
+        for level, label, pose, issues in r.wrong:
+            if level == BURN:
+                assert any(h in holes and m not in cuts for h, m in pose.pairs), label
+                if label == '转 180°':
+                    assert stop in report.card(r, level, label, pose, issues)
+        fixed_host = [p._replace(keyed=p in holes) for p in host]
+        fixed_mod = [p for p in mod if p not in cuts]
+        wanted = frozenset(r.pose.pairs) - set(r.keys)
+        actual = brute_force(fixed_host, fixed_mod)
+        assert len(wanted) == kept and wanted in actual
+        assert len(actual) == (4 if refs == 'J2' else 1)
+        assert {frozenset(p.pairs) for p in poses(fixed_host, fixed_mod)[0]} == actual
+        checked = examine(fixed_host, fixed_mod, reference=r.simulated[0], reference_face=r.pose.flip, **options)
+        assert [lv for lv, *_ in checked.wrong] == ([NOGND, NOGND, OK] if refs == 'J2' else [])
+        if refs == 'J2':
+            assert '另有 2 种错插需要复核' in ' '.join(r.advice)
 
 
 def faults(mod):

@@ -25,6 +25,7 @@ import sys
 import zipfile
 from collections import Counter, defaultdict, namedtuple
 from functools import lru_cache
+from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -251,7 +252,9 @@ def fits(holes, pins, max_shift, *, include_faces=False):
         return [], pitch
     full = max(len(p.pairs) for p in found.values())
     seated = [p for p in found.values() if len(p.pairs) == full]
-    # 最大错位距离以同朝向的最深插接位置为基准。
+    # 即使堵孔挡住反插，反向错一位也可能插入。保留未堵孔时的定位基准。
+    if any(keyed for _, keyed in holes):
+        seated.extend(fits(tuple((at, False) for at in H), pins, 0, include_faces=True)[0])
     near = [p for p in found.values() if any(
         p.flip == s.flip and abs(p.turn - s.turn) < 0.05
         and abs(p.center - s.center) <= (max_shift + 0.1) * pitch for s in seated)]
@@ -417,6 +420,9 @@ def analyse(host, mod, max_shift=1, *, roles=None, required=(), face=None, refer
         return stacked and p.flip, level >= NOGND, likely, level, len(issues), p.flip
     best = min(options, key=rank)
     wrong = []
+    seats = [p for p in all_poses if len(p.pairs) == full]
+    if any(h.keyed for h in host):
+        seats.extend(poses([h._replace(keyed=False) for h in host], mod, 0, include_faces=True)[0])
     seen = {pair_ids(best[0].pairs)} if face is not None else set()
     for p, issues in sorted(judged, key=lambda item: item[0].flip != best[0].flip):
         pairing = pair_ids(p.pairs)
@@ -425,7 +431,7 @@ def analyse(host, mod, max_shift=1, *, roles=None, required=(), face=None, refer
         if face is not None:
             seen.add(pairing)
         deg = round(math.degrees(cmath.phase(p.turn / best[0].turn))) % 360
-        seat = min((q for q in all_poses if len(q.pairs) == full and q.flip == p.flip
+        seat = min((q for q in seats if q.flip == p.flip
                     and abs(q.turn - p.turn) < 0.05), key=lambda q: abs(q.center - p.center))
         gap = p.center - seat.center
         off = round(abs(gap) / pitch)
@@ -434,29 +440,6 @@ def analyse(host, mod, max_shift=1, *, roles=None, required=(), face=None, refer
                                     f'转 {deg}°' if deg else '', f'向{side}错 {off} 位' if off else '') if s)
         wrong.append((worst(issues), name or '换个位置', p, issues))
     return best, sorted(wrong, key=lambda w: (-w[0], w[1])), full
-
-
-def keying(best, wrong, limit=2, *, required=()):
-    """找可牺牲的脚（悬空，或还有别的脚接同一网络）：堵住主板这个孔、剪掉模块这根针，
-    让会烧的插法插不进去。保留必接脚对以及至少两对引脚。返回 [(主板脚, 模块脚)]。"""
-    burns = [p for lv, _, p, _ in wrong if lv == BURN]
-    links = Counter((h.net, m.net) for h, m in best.pairs)
-    prefer = {'': 2, 'GND': 1}
-    required = set(required)
-    limit = min(limit, len(best.pairs) - 2)
-    keys = []
-    while burns and len(keys) < limit:
-        options = [(sum(any(hh is h and mm is not m for hh, mm in p.pairs) for p in burns),
-                    prefer.get(role(h.net if m.net else '')[0], 0), h, m)
-                   for h, m in best.pairs if (h, m) not in required
-                   and not (h.net and m.net and links[h.net, m.net] < 2)]
-        stopped, _, h, m = max(options, key=lambda o: o[:2], default=(0, 0, None, None))
-        if not stopped:
-            break
-        keys.append((h, m))
-        links[h.net, m.net] -= 1
-        burns = [p for p in burns if not any(hh is h and mm is not m for hh, mm in p.pairs)]
-    return keys
 
 
 def keyed_pose(host, mod, best, keys, max_shift=1):
@@ -475,12 +458,87 @@ def burn_count(wrong):
     return sum(lv == BURN for lv, *_ in wrong)
 
 
+def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=()):
+    """比较最多两对可牺牲脚。每个候选都重新枚举并核对预期连接和风险。"""
+    expected, original_issues = best
+    required = set(required)
+    live = Counter((h.net, m.net) for h, m in expected.pairs if h.net and m.net)
+
+    def cost(pair):
+        h, m = pair
+        if not h.net or not m.net:
+            return int(bool(h.net or m.net))
+        kinds = {role(h.net, 'host', roles)[0], role(m.net, 'module', roles)[0]}
+        return 4 if 'PWR' in kinds else 2 if kinds == {'GND'} else 3
+
+    eligible = sorted((p for p in expected.pairs if (pin_id(p[0]), pin_id(p[1])) not in required
+                       and live[p[0].net, p[1].net] != 1),
+                      key=lambda p: (cost(p), pin_id(p[0]), pin_id(p[1])))
+    touched = {p for lv, _, pose, _ in wrong if lv == BURN for pair in pose.pairs for p in pair}
+    baseline = burn_count(wrong)
+    search = {'tested': 0, 'verified': 0, 'fit_rejected': 0, 'risk_rejected': 0}
+    best_score, chosen, simulation = None, [], None
+    for size in range(1, min(2, len(expected.pairs) - 2) + 1):
+        for keys in combinations(eligible, size):
+            if not any(h in touched or m in touched for h, m in keys):
+                continue
+            removed = Counter((h.net, m.net) for h, m in keys if h.net and m.net)
+            if any(count == live[link] for link, count in removed.items()):
+                continue
+            search['tested'] += 1
+            fixed_host, fixed_mod, fixed_pose = keyed_pose(host, mod, expected, keys, max_shift)
+            if fixed_pose is None:
+                search['fit_rejected'] += 1
+                continue
+            pairing = pair_ids(fixed_pose.pairs)
+            fixed_best, fixed_wrong, _ = analyse(fixed_host, fixed_mod, max_shift, roles=roles, required=required,
+                                                 face=expected.flip, reference=pairing)
+            if fixed_best is None or worst(fixed_best[1]) > worst(original_issues):
+                search['fit_rejected'] += 1
+                continue
+            remaining = burn_count(fixed_wrong)
+            if remaining >= baseline:
+                search['risk_rejected'] += 1
+                continue
+
+            blocked, clipped = map(set, zip(*keys))
+            prior = {}
+            checked = {pair_ids(p.pairs) for _, _, p, _ in fixed_wrong}
+            hidden = False
+            # 堵孔可能挡住某方向的正插，却仍允许这个方向错一位。
+            # 复算的搜索中心会改变，必须逐一重放原姿态，不能把移出窗口算成消除。
+            for lv, _, pose, _ in wrong:
+                surviving = [(h, m) for h, m in pose.pairs if m not in clipped]
+                if len(surviving) < 2 or any(h in blocked for h, _ in surviving):
+                    continue
+                mapping = pair_ids(surviving)
+                prior[mapping] = max(lv, prior.get(mapping, OK))
+                if mapping not in checked and worst(judge(pose._replace(pairs=surviving), roles, required)) >= RISK:
+                    hidden = True
+                    break
+            if hidden or any(lv >= RISK and lv > prior.get(pair_ids(pose.pairs), OK)
+                             for lv, _, pose, _ in fixed_wrong):
+                search['risk_rejected'] += 1
+                continue
+
+            search['verified'] += 1
+            score = remaining, size, tuple(sorted(map(cost, keys), reverse=True))
+            if best_score is None or score < best_score:
+                best_score, chosen = score, list(keys)
+                simulation = pairing, remaining, worst(fixed_best[1])
+                search['other_warnings'] = [name for level, name, *_ in fixed_wrong if OK < level < BURN]
+        if best_score is not None and best_score[0] == 0:
+            break
+    return chosen, simulation, search
+
+
 def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, cut=(), reference=(), reference_face=None):
     """检查一遍。结论供命令行、网页报告和测试共用。"""
     r = SimpleNamespace(code=2, status='no_fit', pose=None, pose_label='候选姿态', issues=[], notes=[], wrong=[],
                         summary='', keys=[], advice=[], host=host, mod=mod, cut=list(cut), max_shift=max_shift,
                         explicit=bool(required or face), face=face, ambiguous=False,
-                        model_keys=bool(cut or any(p.keyed for p in host)), simulated=None)
+                        model_keys=bool(cut or any(p.keyed for p in host)), simulated=None,
+                        search=None)
     r.expected = tuple(f'{h[0]}.{h[1]}={m[0]}.{m[1]}' for h, m in required)
     roles = ROLES if roles is None else roles
     flip = None if face is None else face == 'back'
@@ -544,27 +602,24 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, cut=(
     clear = sum(lv == OK for lv, *_ in wrong)
     r.summary = f'可能的插错方式：{len(wrong)} 种' + (f'，其中 {clear} 种未见异常' if clear else '')
     if burn_count(wrong) and not reference and not (r.ambiguous or partial or inferred_flip or level >= RISK):
-        keep = [(h, m) for h, m in r.pose.pairs if (pin_id(h), pin_id(m)) in anchors]
-        keys = keying(r.pose, wrong, required=keep)
-        if keys:
-            fixed_host, fixed_mod, fixed_pose = keyed_pose(host, mod, r.pose, keys, max_shift)
-            if fixed_pose:
-                pairing = pair_ids(fixed_pose.pairs)
-                fixed_best, fixed_wrong, _ = analyse(fixed_host, fixed_mod, max_shift, roles=roles, required=required,
-                                                     face=r.pose.flip, reference=pairing)
-                if fixed_best and worst(fixed_best[1]) <= level and burn_count(fixed_wrong) < burn_count(wrong):
-                    r.keys = keys
-                    r.simulated = (pairing, burn_count(fixed_wrong), worst(fixed_best[1]))
+        r.keys, r.simulated, r.search = keying(host, mod, (r.pose, r.issues), wrong, max_shift,
+                                              roles=roles, required=anchors)
         if r.keys:
             holes, cuts = zip(*r.keys)
             names = lambda pins: '、'.join(f'{p.ref}.{p.num}' for p in pins)
             r.advice = [f'建议：堵住主板 {names(holes)} 的孔，剪掉模块 {names(cuts)} 的针，'
-                        f'模型中高风险插法由 {burn_count(wrong)} 种降到 {r.simulated[1]} 种']
+                        f'模型中高风险插法由 {burn_count(wrong)} 种降到 {r.simulated[1]} 种',
+                        f'复算 {r.search["tested"]} 个防呆方案，{r.search["verified"]} 个保留预期连接并降低高风险。']
+            pending = r.search['other_warnings']
+            if pending:
+                r.advice.append(f'实施后另有 {len(pending)} 种错插需要复核：' + '、'.join(pending))
             spare = [h for h, m in r.keys if h.net and m.net]
             if spare:
                 r.advice.append(f'{names(spare)} 是冗余的 {"、".join(sorted({p.net for p in spare}))} 脚，剪之前请确认剩下的脚载流够用')
         else:
-            r.advice = ['可以考虑带防呆结构的接插件（如 XH、牛角座）。']
+            reason = (f'复算 {r.search["tested"]} 个候选，均未同时通过接线与风险验证。'
+                      if r.search['tested'] else '没有可调整且能影响高风险插法的脚对。')
+            r.advice = [reason, '可以考虑带防呆结构的接插件（如 XH、牛角座）。']
     return r
 
 
