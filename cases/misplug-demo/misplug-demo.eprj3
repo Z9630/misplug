@@ -1,0 +1,158 @@
+{
+  "name": "misplug-demo",
+  "owner_uuid": "0819f05c4eef4c71ace90d822a990e87",
+  "creator_uuid": "0819f05c4eef4c71ace90d822a990e87",
+  "created_at": "2026-12-11 10:58:07",
+  "updated_at": "2026-12-11 10:58:07",
+  "modifier_uuid": "0819f05c4eef4c71ace90d822a990e87",
+  "content": "misplug 参赛案例：步进滑台控制器（底板 + 主控小板）",
+  "archive": false,
+  "cbb_project": 0,
+  "thumb": "",
+  "ticket": 1,
+  "g_ticket": 1,
+  "boards": [],
+  "block_symbol_attrs_groups": {},
+  "default_sheet": "1f76edefc90f358d",
+  "branch_uuid": "",
+  "pcb_count": 0,
+  "format": "folder",
+  "profile": {
+    "boards": {
+      "9e6dc52844632643": {
+        "uuid": "9e6dc52844632643",
+        "title": "base",
+        "zIndex": 1
+      },
+      "97e7d932209a0e04": {
+        "uuid": "97e7d932209a0e04",
+        "title": "mcu_v1",
+        "zIndex": 2
+      },
+      "22cd6218f69c28ea": {
+        "uuid": "22cd6218f69c28ea",
+        "title": "mcu_v2",
+        "zIndex": 3
+      }
+    },
+    "schematics": {
+      "01a2632c553591ad": {
+        "uuid": "01a2632c553591ad",
+        "name": "base",
+        "board": "9e6dc52844632643",
+        "source": "",
+        "version": "1796958418117",
+        "updateTime": 1796958418117
+      },
+      "adfe5ce51e033a4a": {
+        "uuid": "adfe5ce51e033a4a",
+        "name": "mcu_v1",
+        "board": "97e7d932209a0e04",
+        "source": "",
+        "version": "1796958125231",
+        "updateTime": 1796958125231
+      },
+      "f1a59c16b9c08c3d": {
+        "uuid": "f1a59c16b9c08c3d",
+        "name": "mcu_v2",
+        "board": "22cd6218f69c28ea",
+        "source": "",
+        "version": "1796958132447",
+        "updateTime": 1796958132447
+      }
+    },
+    "sheets": {
+      "5fb363d2cee24957": {
+        "uuid": "5fb363d2cee24957",
+        "title": "P1",
+        "schematic_uuid": "01a2632c553591ad",
+        "zIndex": 1,
+        "source": "",
+        "version": "1796958418117",
+        "updateTime": 1796958418117
+      },
+      "3ddd7f4d34b41dc0": {
+        "uuid": "3ddd7f4d34b41dc0",
+        "title": "P1",
+        "schematic_uuid": "adfe5ce51e033a4a",
+        "zIndex": 1,
+        "source": "",
+        "version": "1796958125231",
+        "updateTime": 1796958125231
+      },
+      "34409aa8344ace7e": {
+        "uuid": "34409aa8344ace7e",
+        "title": "P1",
+        "schematic_uuid": "f1a59c16b9c08c3d",
+        "zIndex": 1,
+        "source": "",
+        "version": "1796958132447",
+        "updateTime": 1796958132447
+      }
+    },
+    "pcbs": {
+      "e69b1b4575f9d88e": {
+        "uuid": "e69b1b4575f9d88e",
+        "title": "base_pcb",
+        "board": "9e6dc52844632643",
+        "parent_uuid": "",
+        "source": "",
+        "version": "1796958448055",
+        "updateTime": 1796958448055
+      },
+      "bb543acc79150e01": {
+        "uuid": "bb543acc79150e01",
+        "title": "mcu_v1_pcb",
+        "board": "97e7d932209a0e04",
+        "parent_uuid": "",
+        "source": "",
+        "version": "1796958389118",
+        "updateTime": 1796958389118
+      },
+      "5557ebb8948b07e4": {
+        "uuid": "5557ebb8948b07e4",
+        "title": "mcu_v2_pcb",
+        "board": "22cd6218f69c28ea",
+        "parent_uuid": "",
+        "source": "",
+        "version": "1796958391405",
+        "updateTime": 1796958391405
+      }
+    },
+    "panels": {
+      "a8a8de444221e94c": {
+        "uuid": "a8a8de444221e94c",
+        "title": "Panel1",
+        "zIndex": null
+      }
+    },
+    "blockSymbols": {},
+    "owner": {
+      "uuid": "0819f05c4eef4c71ace90d822a990e87"
+    },
+    "simSchematics": {},
+    "simulations": {}
+  },
+  "config": {
+    "defaultSheet": "1f76edefc90f358d",
+    "settings": {
+      "UNIVERSAL": {
+        "dataType": "UNIVERSAL",
+        "data": {
+          "allowLibRename": true,
+          "defaultNetName": true,
+          "wireMultipleNet": true,
+          "netFlagCrossLayerConnection": true,
+          "netLabelCrossPageConnection": true,
+          "busGenerateNetClass": true,
+          "relevanceDisplayRow": "SINGLE",
+          "relevanceBelongSchPage": "NAME",
+          "relevanceLocation": "ZONE",
+          "multipartCrossLayer": true,
+          "nonElectronicAddIntoBom": false,
+          "nonElectronicUpdatePcb": false
+        }
+      }
+    }
+  }
+}

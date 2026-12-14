@@ -1,0 +1,396 @@
+"""python test_misplug.py        不需要安装嘉立创EDA"""
+import contextlib
+import io
+import os
+import re
+import sys
+import tempfile
+from collections import Counter
+from itertools import combinations
+from pathlib import Path
+from unittest.mock import patch
+
+import misplug
+from misplug import BURN, MISWIRED, NOGND, OK, RISK, UNSURE, Pin, analyse, documents, examine, judge, keying, pcb_pins, poses, read
+
+CASES = Path(__file__).with_name('cases')
+PCB = CASES / 'misplug-demo' / 'pcb'
+BASE, MCU1, MCU2 = (PCB / f'{n}_pcb.epcb2' for n in ('base', 'mcu_v1', 'mcu_v2'))
+
+
+def header(*nets, pitch=2.54, at=0):
+    return [Pin('J1', str(i + 1), n, at + i * pitch) for i, n in enumerate(nets)]
+
+
+def run(*argv):
+    misplug.ROLES.clear()
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = misplug.main(list(argv))
+    return code, out.getvalue()
+
+
+def test_bottom_layer_is_mirrored_along_y():
+    # 官方规范没写底层规则；43 个真实底层器件反推出先沿 Y 镜像再旋转，想当然的 X 镜像会差 180°
+    log = '\n'.join([
+        '{"type":"DOCHEAD"}||{"docType":"FOOTPRINT","uuid":"f"}|',
+        '{"type":"PAD","ticket":1,"id":"a"}||{"num":"1","centerX":100,"centerY":50}|',
+        '{"type":"PAD","ticket":1,"id":"b"}||{"num":"2","centerX":0,"centerY":0}|',
+        '{"type":"PAD","ticket":2,"id":"b"}||{"num":"2","centerX":300,"centerY":0}|',     # 新 ticket 覆盖旧的
+        '{"type":"PAD","ticket":3,"id":"c"}||{"num":"3","centerX":1,"centerY":1}|',
+        '{"type":"PAD","ticket":4,"id":"c"}||""|',                                        # 已删除
+        '{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"p"}|',
+        '{"type":"COMPONENT","ticket":1,"id":"c1"}||{"x":1000,"y":2000,"angle":90,"layerId":2,"attrs":{"防呆脚":"2"}}|',
+        '{"type":"ATTR","ticket":1,"id":"c1x"}||{"parentId":"c1","key":"Designator","value":"J1"}|',
+        '{"type":"ATTR","ticket":1,"id":"c1y"}||{"parentId":"c1","key":"Footprint","value":"f"}|',
+        r'{"type":"PAD_NET","ticket":1,"id":"[\"PAD_NET\",\"c1\",\"1\",\"a\"]"}||{"padNet":"GND"}|',
+        r'{"type":"PAD_NET","ticket":1,"id":"[\"PAD_NET\",\"c1\",\"2\",\"b\"]"}||{"padNet":"GND"}|'])
+    [(_, pins)] = pcb_pins(documents(log))
+    got = [(p.ref, p.num, p.net, round(p.at.real / misplug.MIL), round(p.at.imag / misplug.MIL)) for p in pins]
+    assert got == [('J1', '1', 'GND', 1050, 2100), ('J1', '2', 'GND', 1000, 2300)], got
+    assert [p.keyed for p in pins] == [False, True]                      # 防呆标记读得回来
+
+
+def test_pose_counts():
+    n = lambda pins, **k: len(poses(pins, pins, **k)[0])
+    row = header('A', 'B', 'C', 'D')
+    assert n(row, max_shift=0) == 2            # 正插、转 180°；单排翻面与转向等效，不重复计
+    assert n(row) == 6                         # 各自再左右错一位
+    double = header(*'ABCDE') + header(*'FGHIJ', at=2.54j)
+    assert n(double, max_shift=0) == 4         # 双排翻面与转向不等效
+    assert n(double) == 20                     # 各自再上下左右错一位
+
+
+def test_single_row_keeps_both_faces_when_requested():
+    row = header('A', 'B', 'C', 'D')
+    found, _ = poses(row, row, max_shift=0, include_faces=True)
+    assert Counter(p.flip for p in found) == {False: 2, True: 2}
+
+
+def test_one_pin_per_hole_and_degenerate_geometry():
+    holes = header('A', 'B', pitch=1)
+    needles = [p._replace(at=at) for p, at in zip(header('A', 'B', 'C'), (0, 0.35, 1))]
+    assert not poses(holes, needles, max_shift=0)[0]   # 两根针挤在同一个孔，不能报为 3/2 脚
+    assert not poses(holes, needles[:1])[0]
+    assert not poses(holes, [needles[0], needles[1]._replace(at=0)])[0]
+    assert not poses(holes, [needles[0], needles[1]._replace(at=float('inf'))])[0]
+    assert not poses(header('A', 'B', pitch=0.35), needles)[0]
+
+    # A flexible candidate can take the other hole to leave room for the constrained pin.
+    assert misplug.match_pins(((0, False), (0.6, False)), (0.25, 0), 0.6) == [(1, 0), (0, 1)]
+
+
+def test_row_spacing_mismatch_is_reported():
+    narrow = header(*'ABCD') + header(*'EFGH', at=22.86j)
+    wide = header(*'ABCD') + header(*'EFGH', at=25.4j)
+    assert analyse(narrow, narrow)[2] == 8
+    assert analyse(narrow, wide)[2] == 4
+
+
+def test_consequences():
+    def level(a, b):
+        return misplug.worst(judge(misplug.Pose(False, 1, 0, list(zip(header(*a), header(*b))))))
+    assert level(['GND', '3V3', 'SDA'], ['GND', '3V3', 'SDA']) == OK
+    assert level(['GND', '3V3'], ['3V3', 'GND']) == BURN
+    assert level(['GND', '5V'], ['GND', '3V3']) == BURN
+    assert level(['GND', '5V'], ['GND', 'SDA']) == BURN
+    assert level(['GND', '3V3'], ['GND', 'SDA']) == RISK
+    assert level(['3V3', 'SDA'], ['3V3', 'SDA']) == NOGND
+    assert level(['GND', '3V3', 'SCL', 'SDA'], ['SDA', 'SCL', 'VCC', 'GND']) == NOGND
+    assert level(['GND', 'VCC'], ['GND', '5V']) == UNSURE                # VCC 到底几伏，不能替人猜
+    assert level(['TX', 'RX'], ['RX', 'TX']) == OK and level(['TX', 'RX'], ['TX', 'RX']) > OK
+    assert level(['GND', 'VIN'], ['GND', 'VBAT']) == UNSURE
+    assert level(['GND', 'SDA', ''], ['GND', '', 'SDA']) == MISWIRED     # 信号跑到了悬空脚上
+    # 没有一对脚直接短路，但经由模块的同一网络把主板电源和地连到了一起
+    assert level(['GND', '3V3'], ['X', 'X']) == BURN
+
+
+def test_roles():
+    for net, want in {'GND': ('GND', None), 'AGND': ('GND', None), 'BAT-': ('GND', None), '3V3': ('PWR', 3.3),
+                      '+5V': ('PWR', 5), '+3.3V': ('PWR', 3.3), 'VCC_1V8': ('PWR', 1.8), 'DRV3V3_AUX': ('PWR', 3.3), 'VCC12V': ('PWR', 12), '3.3V': ('PWR', 3.3), 'USB_VBUS': ('PWR', 5),
+                      'VCC': ('PWR', None), 'SDA': ('SIG', None), '5V_EN': ('SIG', None), '': ('', None)}.items():
+        assert misplug.role(net) == want, (net, misplug.role(net))
+
+
+def test_keying_really_blocks_the_burning_poses():
+    pins = header('GND', '3V3', 'SDA', '', '5V')
+    best, wrong, _ = analyse(pins, pins)
+    [(h, _)] = keying(best[0], wrong)
+    assert h.num == '4' and any(lv == BURN for lv, *_ in wrong)
+    # 不用 keying 自己的算法复核：真的去掉那根针、堵上那个孔，再数一遍还剩几种
+    left = [p for lv, _, p, _ in wrong if lv == BURN
+            and not any(hh.num == '4' and mm.num != '4' for hh, mm in p.pairs)]
+    assert not left
+
+
+def test_keying_retains_required_pairs_and_a_recheckable_pose():
+    host, mod = header('', '', 'GND'), header('GND', '3V3', '3V3')
+    best, wrong, _ = analyse(host, mod)
+    expected, _ = best
+    keys = keying(expected, wrong)
+    assert len(keys) == 1
+    assert keying(expected, wrong, required=expected.pairs) == []
+
+    fixed_host, fixed_mod, verified = misplug.keyed_pose(host, mod, expected, keys)
+    assert len(fixed_mod) == 2 and sum(p.keyed for p in fixed_host) == 1
+    assert verified.flip == expected.flip and set(verified.pairs) == set(expected.pairs) - set(keys)
+    assert misplug.keyed_pose(host, mod, expected, expected.pairs[:2])[-1] is None
+
+
+def brute_force(host, mod):
+    """不共用 misplug 的任何代码：把脚放到 2.54 mm 的格子上，穷举 8 种朝向和所有平移。"""
+    def grid(pins):
+        x0, y0 = min(p.at.real for p in pins), min(p.at.imag for p in pins)
+        return [(round((p.at.real - x0) / 2.54), round((p.at.imag - y0) / 2.54), p) for p in pins]
+    holes = {(x, y): p for x, y, p in grid(host)}
+    found, size = {}, range(-40, 41)
+    for mirror in (1, -1):
+        for a, b, c, d in ((1, 0, 0, 1), (0, -1, 1, 0), (-1, 0, 0, -1), (0, 1, -1, 0)):
+            turned = [(a * x + b * y * mirror, c * x + d * y * mirror, p) for x, y, p in grid(mod)]
+            hits = {}
+            for dx in size:
+                for dy in size:
+                    pairs = [(holes[x + dx, y + dy], p) for x, y, p in turned if (x + dx, y + dy) in holes]
+                    if len(pairs) > 1 and not any(h.keyed for h, _ in pairs):
+                        hits[dx, dy] = frozenset(pairs)
+            found[mirror, a, b] = hits
+    full = max(len(v) for hits in found.values() for v in hits.values())
+    return {v for hits in found.values() for (dx, dy), v in hits.items()
+            if any(len(hits.get((dx + i, dy + j), ())) == full for i, j in ((0, 0), (0, 1), (1, 0), (0, -1), (-1, 0)))}
+
+
+def test_no_pose_is_missed():
+    for a, b in ((f'{BASE}@J2', f'{MCU1}@J1'), (f'{BASE}@J2', f'{MCU2}@J1'), (f'{BASE}@J3,J4', f'{CASES}/a4988.csv'),
+                 (f'{BASE}@J6', f'{CASES}/oled_gnd.csv'), (f'{BASE}@J2', f'{BASE}@J2')):
+        host, mod = read(a), read(b)
+        want, got = brute_force(host, mod), {frozenset(p.pairs) for p in poses(host, mod)[0]}
+        assert got == want and len(got) > 5, (a, b, len(got), len(want))
+        host = [p._replace(keyed=p.num == '2') for p in host]            # 堵一个孔再比一次
+        assert {frozenset(p.pairs) for p in poses(host, mod)[0]} == brute_force(host, mod)
+
+
+def faults(mod):
+    """模拟画板时的错误，一次只改一处。返回 (种类, 改坏的引脚表)。"""
+    nets = [p.net for p in mod]
+    center = sum(p.at for p in mod) / len(mod)
+    wire = lambda new: [p._replace(net=n) for p, n in zip(mod, new)]
+    move = lambda f, layer=lambda n: n: [p._replace(at=center + f(p.at - center), layer=layer(p.layer)) for p in mod]
+    for i, j in combinations(range(len(mod)), 2):
+        new = nets[:]
+        new[i], new[j] = new[j], new[i]
+        yield '两脚接反', wire(new)
+    for i in range(len(mod)):
+        for n in sorted(set(nets) - {''}):
+            yield '接错网络', wire(nets[:i] + [n] + nets[i + 1:])
+    yield '整排错位', wire(nets[1:] + nets[:1])
+    yield '整排错位', wire(nets[-1:] + nets[:-1])
+    yield '整排倒序', wire(nets[::-1])
+    yield '镜像', move(lambda z: z.conjugate())
+    yield '镜像', move(lambda z: -z.conjugate())
+    if any(p.layer for p in mod):
+        yield '画错层', move(lambda z: -z.conjugate(), lambda n: 3 - n)
+    for mm in (2.0, 3.96):
+        yield '针距错', move(lambda z: z * mm / 2.54)
+    for mm in (1.27, 2.54):
+        yield '排距错', move(lambda z: z + (mm if z.real > 0.1 else 0))
+        yield '排距错', move(lambda z: z + (mm * 1j if z.imag > 0.1 else 0))
+
+
+def test_injected_faults_are_found():
+    total, missed = Counter(), Counter()
+    for a, b, roles in ((f'{BASE}@J2', f'{MCU2}@J1', {}), (f'{BASE}@J6', f'{CASES}/oled_gnd.csv', {}),
+                        (f'{BASE}@J3,J4', f'{CASES}/a4988.csv', {'VMOT': ('PWR', 12), 'VDD': ('PWR', 3.3)})):
+        host, mod = read(a), read(b)
+
+        def check(pins):
+            misplug.ROLES.clear()
+            misplug.ROLES.update(roles)
+            r = examine(host, pins)
+            return r, {re.sub(r'\S+\.\S+ ', '', note) for note in r.notes + ([] if r.pose else [r.head])}
+
+        def wired(pins):
+            """不用 misplug 的判断：照原来那样插，接通了哪些网络。"""
+            put = lambda at: pose.turn * (at.conjugate() if pose.flip else at)
+            shift = pose.center - sum(put(p.at) for p in mod) / len(mod)
+            return {(h.net, p.net) for p in pins for h in host if abs(put(p.at) + shift - h.at) < 0.4 and h.net and p.net}
+        good, usual = check(mod)
+        pose = good.pose
+        for kind, bad in faults(mod):
+            if wired(bad) != wired(mod):                                 # 接通的网络没变，就不算画错
+                total[kind] += 1
+                missed[kind] += not check(bad)[1] - usual
+    n, found = sum(total.values()), sum(total.values()) - sum(missed.values())
+    print(f'   注入 {n} 处错误，检出 {found} 处（{found / n:.1%}）：'
+          + '，'.join(f'{k} {total[k] - missed[k]}/{total[k]}' for k in total))
+    assert n > 400 and found / n >= 0.99
+
+
+def test_strapped_pins_are_not_power():
+    # 底板把模块的几个配置脚接在一起，不能当成电源；把使能脚接 3V3 也是正常用法，只请人确认
+    with tempfile.TemporaryDirectory() as d:
+        a, b = Path(d, 'a.csv'), Path(d, 'b.csv')
+        for f, nets in ((a, 'GND 3V3 MS MS MS 3V3'), (b, 'GND 3V3 MS1 MS2 MS3 EN')):
+            f.write_text('num,net,x,y\n' + ''.join(f'{i},{n},{i * 2.54},0\n' for i, n in enumerate(nets.split())), 'utf-8')
+        code, text = run(str(a), str(b))
+        assert code == 1 and text.startswith('推定插法') and ' | 信号 MS\n' in text, text
+
+
+def test_cases():
+    for args, code, phrase in (
+            ((f'{BASE}@J2', f'{MCU1}@J1', '--face', 'front', '--expect', 'J2.1=J1.2'), 2, '脚位是否画成镜像'),
+            ((f'{BASE}@J2', f'{MCU2}@J1'), 1, '高风险插法由 14 种降到 0 种'),
+            ((f'{BASE}@J3,J4', f'{CASES}/a4988.csv'), 1, '12V 灌进信号脚：J4.1 12V ↔ a4988.L8 DIR'),
+            ((f'{BASE}@J6', f'{CASES}/oled_gnd.csv'), 1, '电压不明'),
+            ((f'{BASE}@J6', f'{CASES}/oled_vcc.csv'), 2, '参考插法存在严重冲突')):
+        got, text = run(*args)
+        assert got == code and phrase in text, (args, got, text)
+
+
+def test_report():
+    with tempfile.TemporaryDirectory() as d:
+        page = Path(d, 'r.html')
+        for args, verdict, pictures in (
+                ((f'{BASE}@J2', f'{MCU1}@J1', '--face', 'front', '--expect', 'J2.1=J1.2'), '参考姿态有电气接线问题', 1),
+                ((f'{BASE}@J2', f'{MCU2}@J1'), '有 14 种候选姿态存在高风险', 20),
+                ((f'{BASE}@J2', f'{CASES}/a4988.csv'), '未找到符合条件的完整插法', 0)):
+            _, text = run(*args, '--html', str(page))
+            html = page.read_text('utf-8')
+            assert f'{verdict}</p>' in html and html.count('接插件俯视图') == pictures and str(page) in text, args
+        # 网络名来自别人的文件，不能原样写进网页
+        bad = Path(d, 'bad.csv')
+        bad.write_text('num,net,x,y\n1,<script>,0,0\n2,"a"" onload=""x",2.54,0\n', 'utf-8')
+        run(str(bad), '--html', str(page))
+        html = page.read_text('utf-8')
+        assert '<script' not in html and '" onload' not in html and '&lt;script&gt;' in html
+        # 手滑把板子文件写在 --html 后面，不能盖掉它
+        try:
+            run(str(bad), '--html', str(bad))
+        except misplug.InputError:
+            return
+        raise AssertionError('板子文件被盖掉了')
+
+
+def test_signal_mismatch_and_ambiguous_pose_need_review():
+    assert not misplug.same('GPIO1', 'GPIO10')
+    left, right = header('A', 'B', 'C'), header('D', 'E', 'F')
+    r = examine(left, right, 0)
+    assert r.code == 1 and r.ambiguous and '候选姿态' in r.head
+    assert sum(i.level == MISWIRED for i in r.issues) == 3
+    declared = misplug.parse_expected(['1=1', '2=2', '3=3'], left, right)
+    r = examine(left, right, 0, required=declared, face='back')
+    assert r.pose.flip and r.status == 'confirmed' and r.code == 1, r  # 反向的其他候选仍有信号不符
+
+
+def test_scoped_roles_cannot_hide_a_voltage_conflict():
+    with tempfile.TemporaryDirectory() as d:
+        host, mod = Path(d, 'host.csv'), Path(d, 'module.csv')
+        data = 'num,net,x,y\n1,GND,0,0\n2,VCC,2.54,0\n3,SDA,5.08,0\n'
+        for file in (host, mod):
+            file.write_text(data, 'utf-8')
+        args = str(host), str(mod), '--face', 'front', '--expect', '1=1', '--expect', '2=2'
+        code, text = run(*args, '--role', 'VCC=3.3V', '--role', 'host:VCC=5V')
+        assert code == 2 and '不同电压相连' in text and 'VCC(5V)' in text and 'VCC(3.3V)' in text
+        code, text = run(*args)
+        assert code == 1 and 'VCC(电压待确认)' in text and '电压不明' in text
+
+
+def test_command_line():
+    with tempfile.TemporaryDirectory() as d:
+        def board(name, *nets):
+            f = Path(d, name + '.csv')
+            f.write_text('num,net,x,y\n' + ''.join(f'{i + 1},{n},{i * 2.54},0\n' for i, n in enumerate(nets)), 'utf-8')
+            return str(f)
+        ours = board('ours', 'GND', '3V3', 'SCL', 'SDA')
+        assert run(ours, board('oled', 'VCC', 'GND', 'SCL', 'SDA'))[0] == 2     # 市面上另一种 OLED 脚序
+        assert run(ours)[0] == 1                                               # 自己配自己没错，但插反会烧
+        assert run(board('safe', '', '', ''), '--face', 'front', '--expect', '1=1')[0] == 0
+        # 真实小车板上的漏报：DRV5_IN 看名字认不出是电源，错一位会把 5V 接到 3.3V
+        car = board('car', 'GND', 'DRV3V3_AUX', 'DRV3V3_AUX', 'DRV5_IN', 'DRV5_IN', 'GND')
+        code, text = run(car, '--max-shift', '1')
+        assert code == 1 and 'DRV5_IN(电压待确认)' in text, text
+        out = Path(d, 'out')
+        with patch.dict(os.environ, PATH='', LCEDA_PRO=''):                    # 没装嘉立创EDA
+            for bad in ((ours + '@J9',), (str(Path(d, 'none.eprj3')) + '@J1',), (f'{BASE}@J2', f'{MCU2}@J1', '--fix', str(out))):
+                try:
+                    run(*bad)
+                except misplug.InputError:
+                    assert not out.exists()                                    # 不留下复制到一半的工程
+                    continue
+                raise AssertionError(bad)
+
+
+def test_write_back_transaction():
+    import json
+
+    def write_document(path, kind, uuid, records=()):
+        entries = [({'type': 'DOCHEAD'}, {'docType': kind, 'uuid': uuid})]
+        entries += [({'type': primitive, 'id': key}, value) for primitive, key, value in records]
+        path.write_text(''.join(f'{json.dumps(head)}||{json.dumps(value)}|\n' for head, value in entries), encoding='utf-8')
+
+    with tempfile.TemporaryDirectory() as d:
+        workspace = Path(d)
+        boards = []
+        for parent in ('left', 'right'):
+            project = workspace / parent / 'shared'
+            board = project / 'pcb' / 'main.epcb2'
+            board.parent.mkdir(parents=True)
+            (project / 'sch').mkdir()
+            (project / 'main.eprj3').write_text('{}', encoding='utf-8')
+            write_document(board, 'PCB', 'board')
+            write_document(project / 'sch' / 'main.esch2', 'SCH_PAGE', 'page')
+            boards.append(board)
+        sources = [p.read_bytes() for p in boards]
+        marks = [(p, {'J1': ['1']}) for p in boards]
+        opened = None
+        closed = []
+
+        def fake_lceda(*command):
+            nonlocal opened
+            if command[0] == 'open':
+                opened = Path(command[2]).parent
+                return {'sessionId': 'mock'}
+            if command[:2] == ('session', 'close'):
+                closed.append(command[3])
+            if command[0] != 'invoke':
+                return None
+            if scenario == 'invoke':
+                raise misplug.InputError('写入中途失败')
+            properties = {'attrs': {misplug.KEY: '1'}}
+            markers = () if scenario == 'disk' else (('STRING', 'silk', {'text': 'KEY'}),)
+            write_document(opened / 'pcb' / 'main.epcb2', 'PCB', 'board', (('COMPONENT', 'pcb', properties), *markers))
+            write_document(opened / 'sch' / 'main.esch2', 'SCH_PAGE', 'page', (('COMPONENT', 'sch', properties),))
+            return {'before': 0, 'after': int(scenario == 'drc'),
+                    'receipt': [{'ref': 'J1', 'pcbId': 'pcb', 'page': 'page', 'schId': 'sch',
+                                 'nums': ['1'], 'silk': ['silk']}]}
+
+        def finalize(stage, copied, changes):
+            assert not out.exists()
+            assert set(copied) == set(boards)
+            assert all(stage in path.parents and path.is_file() for path in copied.values())
+            assert all(out in change['path'].parents and change['before'] == change['after'] == 0 for change in changes)
+            if scenario == 'finalize':
+                raise misplug.InputError('复查失败')
+
+        for scenario, message in (('invoke', '写入中途失败'), ('drc', 'DRC 违规增加'),
+                                  ('disk', '丝印未落盘'), ('finalize', '复查失败'), ('success', '')):
+            out = workspace / scenario
+            with patch.object(misplug, 'lceda', fake_lceda), contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    published = misplug.write_back(out, marks, finalize=finalize)
+                except misplug.InputError as error:
+                    assert message and message in str(error) and not out.exists()
+                else:
+                    assert not message
+                    assert [published[p].parent.parent.name for p in boards] == ['shared', 'shared-2']
+                    assert all(p.exists() for p in published.values())
+            assert not list(workspace.glob('.misplug-*'))
+            assert [p.read_bytes() for p in boards] == sources
+        assert closed == ['mock'] * 7
+
+
+if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')
+    for name, f in list(globals().items()):
+        if name.startswith('test_'):
+            f()
+            print('ok', name)

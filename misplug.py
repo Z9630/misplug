@@ -1,0 +1,912 @@
+#!/usr/bin/env python3
+"""misplug：插错了会烧什么？
+
+读嘉立创EDA 的板子，由焊盘坐标推出两块板插到一起时哪些脚真的相碰，
+再枚举模型范围内的插反、错位和翻面，逐一检查电气风险。
+
+    python misplug.py 底板.epcb2@J1,J2 核心板.epcb2@H2,H3
+    python misplug.py 核心板.epcb2@H2,H3                       只查一块板防不防呆
+    python misplug.py 底板.epcb2@J1 核心板.epcb2@H2 --html 报告.html   把结果画成网页
+    python misplug.py 底板.epcb2@J1 核心板.epcb2@H2 --fix 副本   把防呆标记写进工程副本
+
+板子可以是 .eprj3 / .epcb2 / .epro2，或引脚表 .csv（列 num,net,x,y，俯视，单位 mm）。
+退出码：0 在检查范围内通过；1 存在风险或待确认项；2 接口无法对合或参考插法有严重冲突；3 输入或 EDA 出错。
+"""
+import argparse
+import cmath
+import csv
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+from collections import Counter, defaultdict, namedtuple
+from functools import lru_cache
+from pathlib import Path
+from types import SimpleNamespace
+
+MIL = 0.0254
+TOL = 0.4            # mm，针心偏离孔心超过它就插不进去
+IO_MAX = 3.6         # V，默认按 3.3V IO 估算
+OK, MISWIRED, UNSURE, RISK, NOGND, BURN = range(6)             # UNSURE：信息不足，绝不当作安全
+LABEL = ['未见异常', '信号待核对', '信息不足', '有风险', '地没接上', '高风险']
+KEY = '防呆脚'       # 接插件属性，值为脚号，如 7,2；在主板上表示堵孔，在模块上表示剪针
+
+# at：复数坐标，mm，俯视；layer：1 顶层，2 底层，0 不知道；keyed：带防呆标记
+Pin = namedtuple('Pin', 'ref num net at layer keyed', defaults=(0, False))
+Pose = namedtuple('Pose', 'flip turn center pairs')            # pairs：[(主板脚, 模块脚)]
+Issue = namedtuple('Issue', 'level text pairs')                # pairs：惹出问题的那几对脚
+
+
+class InputError(Exception):
+    pass
+
+
+# ---------- 读板 ----------
+
+def documents(text):
+    """V3 日志 → {(文档类型, uuid): {(图元类型, id): 内容}}。同一图元取 ticket 最大的，内容为空即已删除。"""
+    docs, cur, deleted = {}, None, set()
+    for line in text.splitlines():
+        head, _, body = line.strip().rstrip('|').partition('||')
+        if not head:
+            continue
+        head, body = json.loads(head), json.loads(body) if body.strip() else ''
+        if head['type'] == 'DOCHEAD':
+            key = (body['docType'], body['uuid'])
+            cur = docs.setdefault(key, {})
+        elif head['type'] == 'DELETE_DOC':
+            deleted.add(key)
+        else:
+            k, ticket = (head['type'], head.get('id')), head.get('ticket', 0)
+            if k not in cur or ticket >= cur[k][0]:
+                cur[k] = ticket, body
+    return {key: {k: body for k, (_, body) in doc.items() if body}
+            for key, doc in docs.items() if key not in deleted}
+
+
+def place(x, y, comp):
+    """封装坐标 → 板上坐标（mil）。底层器件先沿 Y 镜像再旋转；官方规范没写，由真实板走线反推验证。"""
+    z = complex(x, -y if comp['layerId'] == 2 else y)
+    return complex(comp['x'], comp['y']) + z * cmath.rect(1, math.radians(comp['angle']))
+
+
+def pcb_pins(docs):
+    """返回 [(板名, [Pin])]。"""
+    footprints = {uuid: d for (kind, uuid), d in docs.items() if kind == 'FOOTPRINT'}
+    boards = []
+    for (kind, _), pcb in docs.items():
+        if kind != 'PCB':
+            continue
+        attrs, nets = defaultdict(dict), {}
+        for (t, i), v in pcb.items():
+            if t == 'ATTR':
+                attrs[v['parentId']][v['key']] = v['value']
+            elif t == 'PAD_NET':
+                nets[tuple(json.loads(i)[1:])] = v['padNet']
+        fanout = Counter(nets.values())
+        pins = []
+        for (t, cid), comp in pcb.items():
+            if t != 'COMPONENT':
+                continue
+            attr = {**(comp.get('attrs') or {}), **attrs[cid]}
+            keyed = re.split(r'[,，;；\s]+', attr.get(KEY) or '')
+            for (pt, pid), pad in footprints.get(attr.get('Footprint'), {}).items():
+                if pt == 'PAD':
+                    net = nets.get((cid, pad['num'], pid), '')
+                    net = net if fanout[net] > 1 else ''       # 只连着自己一个焊盘的网络等于悬空
+                    pins.append(Pin(attr.get('Designator', '?'), pad['num'], net,
+                                    place(pad['centerX'], pad['centerY'], comp) * MIL,
+                                    comp['layerId'], pad['num'] in keyed))
+        boards.append((pcb.get(('META', 'META'), {}).get('title', '?'), pins))
+    return boards
+
+
+def locate(spec):
+    """'路径@J1,J2' → (文件, [位号])。"""
+    name, _, refs = spec.rpartition('@') if '@' in spec and not Path(spec).exists() else (spec, '', '')
+    path = Path(name)
+    if not path.exists():
+        raise InputError(f'找不到 {path}')
+    if path.is_dir() or path.suffix == '.eprj3':
+        files = sorted((path if path.is_dir() else path.parent).glob('pcb/*.epcb2'))
+        if len(files) != 1:
+            raise InputError(f'{path} 里有 {len(files)} 块 PCB，请直接指定其中一个：' + '、'.join(map(str, files)))
+        path = files[0]
+    return path, refs.split(',') if refs else []
+
+
+def read(spec):
+    """'路径@J1,J2' → [Pin]。"""
+    path, want = locate(spec)
+    if path.suffix == '.csv':
+        with path.open(encoding='utf-8-sig', newline='') as f:
+            rows = csv.DictReader(f, strict=True)
+            try:
+                if not {'num', 'net', 'x', 'y'}.issubset(rows.fieldnames or []):
+                    raise InputError(f'{path} 需要 num,net,x,y 四列')
+                pins = [Pin(path.stem, row['num'].strip(), row['net'].strip(),
+                            complex(float(row['x']), float(row['y']))) for row in rows]
+            except (AttributeError, TypeError, ValueError, csv.Error) as exc:
+                raise InputError(f'{path} 第 {rows.line_num} 行的引脚数据无效') from exc
+    else:
+        try:
+            if path.suffix == '.epro2':
+                with zipfile.ZipFile(path) as z:
+                    texts = [z.read(n).decode('utf-8') for n in z.namelist() if n.endswith('.epru')]
+            elif path.suffix == '.epcb2':
+                texts = [path.read_text(encoding='utf-8')]
+            else:
+                raise InputError(f'{path} 格式不受支持，请使用 .epcb2、.eprj3、.epro2 或 .csv')
+            boards = [b for t in texts for b in pcb_pins(documents(t))]
+        except (ValueError, TypeError, KeyError, zipfile.BadZipFile) as exc:
+            raise InputError(f'{path} PCB 数据无效：{exc}') from exc
+        if len(boards) != 1:
+            raise InputError(f'{path} 里有 {len(boards)} 块 PCB，请另存为 .eprj3 工程，再指定其中一个 .epcb2 文件')
+        pins = boards[0][1]
+    if want:
+        missing = set(want) - {p.ref for p in pins}
+        if missing:
+            raise InputError(f'{path} 里没有 {"、".join(sorted(missing))}；现有位号：'
+                             + '、'.join(sorted({p.ref for p in pins})))
+        pins = [p for p in pins if p.ref in want]
+    elif path.suffix != '.csv':
+        raise InputError(f'请用 @ 指定接插件位号，如 {path}@J1,J2；现有位号：'
+                         + '、'.join(sorted({p.ref for p in pins})))
+    if len(pins) < 2:
+        raise InputError(f'{spec} 不足 2 个引脚，无法判断姿态')
+    names = {(p.ref, p.num) for p in pins}
+    if len(names) != len(pins) or any(not p.num for p in pins):
+        raise InputError(f'{spec} 有重复或缺失的引脚编号')
+    if any(not cmath.isfinite(p.at) for p in pins):
+        raise InputError(f'{spec} 含无效的引脚坐标')
+    return pins
+
+
+# ---------- 枚举姿态 ----------
+
+def neighbours(points):
+    """每个点和它所有等距近邻。只取一个会漏掉双排针整排错位：被选中的近邻可能正好悬空。"""
+    for a in points:
+        distances = [(abs(q - a), q) for q in points if q != a]
+        nearest = min((d for d, _ in distances), default=math.inf)
+        yield from ((a, q) for d, q in distances if d <= nearest + TOL)
+
+
+def poses(host, mod, max_shift=1, *, include_faces=False):
+    """枚举 mod 插得进 host 的姿态：错位不超过 max_shift 个针距，含翻面。返回 ([Pose], 针距)。"""
+    found, pitch = fits(tuple((p.at, p.keyed) for p in host), tuple(p.at for p in mod), max_shift,
+                        include_faces=include_faces)
+    return [p._replace(pairs=[(host[j], mod[i]) for j, i in p.pairs]) for p in found], pitch
+
+
+def match_pins(holes, pins, pitch):
+    """固定姿态下一孔只配一针。返回 (孔下标, 针下标)，有针撞上插座或共用孔则返回 None。"""
+    candidates = {}
+    for i, pin in enumerate(pins):
+        distances = [(abs(at - pin), j) for j, (at, _) in enumerate(holes)]
+        nearby = sorted((d, j) for d, j in distances if d <= TOL and not holes[j][1])
+        if nearby:
+            candidates[i] = [j for _, j in nearby]
+        else:
+            nearest = min(d for d, _ in distances)
+            if nearest <= TOL or nearest < 0.75 * pitch:
+                return None
+
+    occupied = {}
+
+    def assign(i, seen):
+        for j in candidates[i]:
+            if j in seen:
+                continue
+            seen.add(j)
+            if j not in occupied or assign(occupied[j], seen):
+                occupied[j] = i
+                return True
+        return False
+
+    for i in sorted(candidates, key=lambda i: (len(candidates[i]), i)):
+        if not assign(i, set()):
+            return None
+    return sorted(occupied.items(), key=lambda pair: pair[1])
+
+
+@lru_cache
+def fits(holes, pins, max_shift, *, include_faces=False):
+    """poses 的几何部分，只看位置，pairs 是下标。holes：((坐标, 堵没堵), …)。"""
+    H = [at for at, _ in holes]
+    for points in (H, pins):
+        if len(points) < 2 or len(set(points)) != len(points):
+            return [], 0
+        if not all(math.isfinite(at.real) and math.isfinite(at.imag) for at in points):
+            return [], 0
+    pitch = min((d for i, a in enumerate(H) for b in H[:i] if (d := abs(a - b)) > TOL), default=0)
+    if not pitch:
+        return [], 0
+    found = {}
+    for flip in (False, True):
+        P = [at.conjugate() if flip else at for at in pins]
+        mid = sum(P) / len(P)
+        tried = set()
+        for a, b in neighbours(P):
+            for h in H:
+                for k in H:
+                    if h == k or abs(abs(h - k) - abs(a - b)) > TOL:
+                        continue
+                    turn = (k - h) / (b - a)
+                    turn /= abs(turn)
+                    shift = h - turn * a
+                    key = tuple(round(v, 1) for v in (turn.real, turn.imag, shift.real, shift.imag))
+                    if key in tried:
+                        continue
+                    tried.add(key)
+                    pairs = match_pins(holes, [turn * q + shift for q in P], pitch)
+                    if pairs and len(pairs) > 1:
+                        matched = (flip if include_faces else None, frozenset(pairs))
+                        found.setdefault(matched, Pose(flip, turn, turn * mid + shift, pairs))
+    if not found:
+        return [], pitch
+    full = max(len(p.pairs) for p in found.values())
+    seated = [p for p in found.values() if len(p.pairs) == full]
+    # 最大错位距离以同朝向的最深插接位置为基准。
+    near = [p for p in found.values() if any(
+        p.flip == s.flip and abs(p.turn - s.turn) < 0.05
+        and abs(p.center - s.center) <= (max_shift + 0.1) * pitch for s in seated)]
+    return near, pitch
+
+
+# ---------- 判断后果 ----------
+
+ROLES = {}           # Python 调用者可提供的默认网络角色
+
+
+def role(net, side=None, roles=None):
+    """网络名 → ('GND'|'PWR'|'SIG'|'', 电压或 None)。"""
+    roles = ROLES if roles is None else roles
+    if (side, net) in roles or net in roles:
+        return roles.get((side, net), roles.get(net))
+    n = net.upper()
+    if not n:
+        return '', None
+    if re.search(r'(^|_)([ADPS]?GND|VSS|BAT-)', n):
+        return 'GND', None
+    if re.search(r'_(EN|PG|FB|DET|CTRL|SENSE)$', n):
+        return 'SIG', None
+    m = re.search(r'(?<![\d.])(\d+)V(\d*)(?![A-Z0-9])|(\d+\.\d+)V', n)
+    if m:
+        return 'PWR', float(m[3] or f'{m[1]}.{m[2] or 0}')
+    if re.search(r'(^|_)VBUS', n):
+        return 'PWR', 5.0
+    if re.search(r'(^|_)(A?VCC|A?VDD|VIN|VBAT|BAT\+|VSYS|VOUT|VM)', n):
+        return 'PWR', None
+    return 'SIG', None
+
+
+def infer(pairs, roles):
+    """名字认不出、两块板上却都占了多个脚的网络，多半是为了过大电流的电源，当作电压不明的电源。
+    只有一边占多个脚的不算：那通常是把几个配置脚接在一起。"""
+    inferred = roles.copy()
+    for side, a, b in (('host', 0, 1), ('module', 1, 0)):
+        mates = defaultdict(list)
+        for pair in pairs:
+            mates[pair[a].net].append(pair[b].net)
+        for net, other in mates.items():
+            if (side, net) not in roles and net not in roles and len(other) > 1 and len(set(other)) == 1:
+                if other[0] and role(net, side, roles)[0] == 'SIG':
+                    inferred[side, net] = 'PWR', None
+    return inferred
+
+
+def pin_id(pin):
+    return pin.ref, pin.num
+
+
+def pair_ids(pairs):
+    return frozenset((pin_id(h), pin_id(m)) for h, m in pairs)
+
+
+def normalized(net):
+    return re.sub(r'[^A-Z0-9]', '', net.upper())
+
+
+def same(a, b):
+    """比较规范化后的完整信号名，串口按 TX 对 RX。"""
+    a, b = normalized(a), normalized(b)
+    cross = {'TX': 'RX', 'RX': 'TX'}
+    target = re.sub(r'(TX|RX)(?=D?\d*$)', lambda m: cross[m[0]], b)
+    return bool(a and a == target)
+
+
+def judge(pose, roles=None, required=()):
+    """返回 [Issue]，最严重的在前：把这个姿态下接通的网络并成组，看每组里混进了什么。"""
+    parent = {}
+
+    def pair_roles(link):
+        h, m = link
+        return role(h.net, 'host', roles), role(m.net, 'module', roles)
+
+    def find(x):
+        while parent.get(x, x) != x:
+            x = parent[x]
+        return x
+
+    live = [(h, m) for h, m in pose.pairs if h.net and m.net]
+    for h, m in live:
+        parent[find(('主', h.net))] = find(('模', m.net))
+    groups = defaultdict(list)
+    for h, m in live:
+        groups[find(('模', m.net))].append((h, m))
+
+    out = []
+    for links in groups.values():
+        electrical = [item for link in links for item in pair_roles(link)]
+        kinds = {k for k, _ in electrical}
+        volts = {v for k, v in electrical if k == 'PWR'}
+        known = volts - {None}
+
+        def add(level, why, *clash):
+            """举证：优先给出直接相碰的那几对脚，没有就给出分别碰到这两类的脚。"""
+            hit = [l for l in links if {k for k, _ in pair_roles(l)} >= set(clash)
+                   and len(set(pair_roles(l))) > 1]
+            if not hit:
+                hit = list(dict.fromkeys(next(l for l in links if c in {k for k, _ in pair_roles(l)}) for c in clash))
+                if len(clash) == 1:
+                    hit = links
+            out.append(Issue(level, why + '；'.join(
+                f'{h.ref}.{h.num} {h.net} ↔ {m.ref}.{m.num} {m.net}' for h, m in hit[:2]), hit))
+        if kinds >= {'GND', 'PWR'}:
+            add(BURN, '电源碰地：', 'GND', 'PWR')
+        elif len(known) > 1:
+            add(BURN, '不同电压相连：', 'PWR')
+        elif kinds >= {'PWR', 'SIG'}:
+            if max(known, default=0) > IO_MAX:
+                add(BURN, f'{max(known):g}V 灌进信号脚：', 'PWR', 'SIG')
+            else:
+                add(RISK, '电源顶住信号脚：', 'PWR', 'SIG')
+        elif kinds >= {'GND', 'SIG'}:
+            add(RISK, '信号脚被接地：', 'GND', 'SIG')
+        elif kinds == {'PWR'} and None in volts:
+            add(UNSURE, '电压不明，请核对能否相连：', 'PWR')
+        elif kinds == {'SIG'}:
+            out += [Issue(MISWIRED, f'信号名对不上：{h.ref}.{h.num} {h.net} ↔ {m.ref}.{m.num} {m.net}', [(h, m)])
+                    for h, m in links if (pin_id(h), pin_id(m)) not in required and not same(h.net, m.net)]
+    # 一边的线跑到了悬空脚上：同名网络两边都有，却没接通。串口本来就要交叉，不算
+    ours = {normalized(h.net): h.net for h, _ in pose.pairs if h.net}
+    theirs = {normalized(m.net): m.net for _, m in pose.pairs if m.net}
+    out += [Issue(MISWIRED, f'两边都有 {ours[n]}，却没有接到一起', [l for l in pose.pairs if l[0].net == ours[n] or l[1].net == theirs[n]])
+            for n in sorted(ours.keys() & theirs.keys())
+            if not re.search(r'(TX|RX)D?\d*$', n) and find(('主', ours[n])) != find(('模', theirs[n]))
+            and any((not h.net or not m.net) and (h.net == ours[n] or m.net == theirs[n]) for h, m in pose.pairs)]
+    kinds = {tuple(k for k, _ in pair_roles(link)) for link in live}
+    both = all('GND' in side for side in zip(*kinds))              # 两边都有地脚插进去了
+    if ('GND', 'GND') not in kinds and (('PWR', 'PWR') in kinds or kinds and both):
+        out.append(Issue(NOGND, '两块板的地没有接到一起', [l for l in pose.pairs if any(k == 'GND' for k, _ in pair_roles(l))]))
+    return sorted(out, key=lambda i: (i.level, i.text), reverse=True)
+
+
+def worst(issues):
+    return issues[0].level if issues else OK
+
+
+def stacked_connectors(host, mod):
+    return {frozenset(p.layer for p in side) for side in (host, mod)} == {frozenset([1]), frozenset([2])}
+
+
+def analyse(host, mod, max_shift=1, *, roles=None, required=(), face=None, reference=()):
+    """返回 (参考插法, [(等级, 名称, 姿态, 问题)] 插错方式, 最多同时对上的脚数)。"""
+    all_poses, pitch = poses(host, mod, max_shift, include_faces=face is not None)
+    if not all_poses:
+        return None, [], 0
+    full = max(len(p.pairs) for p in all_poses)
+    judged = [(p, judge(p, roles, required)) for p in all_poses]
+    wanted = set(required) | set(reference)
+    options = [item for item in judged if len(item[0].pairs) == full
+               and (face is None or item[0].flip == face) and wanted <= pair_ids(item[0].pairs)]
+    if not options:
+        return None, [], full
+    stacked = not wanted and face is None and stacked_connectors(host, mod)
+
+    def rank(item):
+        p, issues = item
+        level = worst(issues)
+        # 没有一种对的，就拿脚号对得最齐的那种来说明问题
+        likely = (-sum(h.num == m.num for h, m in p.pairs), abs(cmath.phase(p.turn))) if level >= NOGND else (0, 0)
+        return stacked and p.flip, level >= NOGND, likely, level, len(issues), p.flip
+    best = min(options, key=rank)
+    wrong = []
+    seen = {pair_ids(best[0].pairs)} if face is not None else set()
+    for p, issues in sorted(judged, key=lambda item: item[0].flip != best[0].flip):
+        pairing = pair_ids(p.pairs)
+        if p is best[0] or pairing in seen:
+            continue
+        if face is not None:
+            seen.add(pairing)
+        deg = round(math.degrees(cmath.phase(p.turn / best[0].turn))) % 360
+        seat = min((q for q in all_poses if len(q.pairs) == full and q.flip == p.flip
+                    and abs(q.turn - p.turn) < 0.05), key=lambda q: abs(q.center - p.center))
+        gap = p.center - seat.center
+        off = round(abs(gap) / pitch)
+        side = '右上左下'[round(cmath.phase(gap) / (math.pi / 2)) % 4]         # 俯视主板时的方向
+        name = '+'.join(s for s in ('焊反面' if p.flip != best[0].flip else '',
+                                    f'转 {deg}°' if deg else '', f'向{side}错 {off} 位' if off else '') if s)
+        wrong.append((worst(issues), name or '换个位置', p, issues))
+    return best, sorted(wrong, key=lambda w: (-w[0], w[1])), full
+
+
+def keying(best, wrong, limit=2, *, required=()):
+    """找可牺牲的脚（悬空，或还有别的脚接同一网络）：堵住主板这个孔、剪掉模块这根针，
+    让会烧的插法插不进去。保留必接脚对以及至少两对引脚。返回 [(主板脚, 模块脚)]。"""
+    burns = [p for lv, _, p, _ in wrong if lv == BURN]
+    links = Counter((h.net, m.net) for h, m in best.pairs)
+    prefer = {'': 2, 'GND': 1}
+    required = set(required)
+    limit = min(limit, len(best.pairs) - 2)
+    keys = []
+    while burns and len(keys) < limit:
+        options = [(sum(any(hh is h and mm is not m for hh, mm in p.pairs) for p in burns),
+                    prefer.get(role(h.net if m.net else '')[0], 0), h, m)
+                   for h, m in best.pairs if (h, m) not in required
+                   and not (h.net and m.net and links[h.net, m.net] < 2)]
+        stopped, _, h, m = max(options, key=lambda o: o[:2], default=(0, 0, None, None))
+        if not stopped:
+            break
+        keys.append((h, m))
+        links[h.net, m.net] -= 1
+        burns = [p for p in burns if not any(hh is h and mm is not m for hh, mm in p.pairs)]
+    return keys
+
+
+def keyed_pose(host, mod, best, keys, max_shift=1):
+    """模拟堵孔剪针并确认原插法的其余脚对仍能同时插上。"""
+    holes = {h for h, _ in keys}
+    cuts = {m for _, m in keys}
+    fixed_host = [p._replace(keyed=True) if p in holes else p for p in host]
+    fixed_mod = [p for p in mod if p not in cuts]
+    remaining = set(best.pairs) - set(keys)
+    possible, _ = poses(fixed_host, fixed_mod, max_shift, include_faces=True)
+    expected = next((p for p in possible if p.flip == best.flip and set(p.pairs) == remaining), None)
+    return fixed_host, fixed_mod, expected
+
+
+def burn_count(wrong):
+    return sum(lv == BURN for lv, *_ in wrong)
+
+
+def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, cut=(), reference=(), reference_face=None):
+    """检查一遍。结论供命令行、网页报告和测试共用。"""
+    r = SimpleNamespace(code=2, status='no_fit', pose=None, pose_label='候选姿态', issues=[], notes=[], wrong=[],
+                        summary='', keys=[], advice=[], host=host, mod=mod, cut=list(cut), max_shift=max_shift,
+                        explicit=bool(required or face), face=face, ambiguous=False,
+                        model_keys=bool(cut or any(p.keyed for p in host)), simulated=None)
+    r.expected = tuple(f'{h[0]}.{h[1]}={m[0]}.{m[1]}' for h, m in required)
+    roles = ROLES if roles is None else roles
+    flip = None if face is None else face == 'back'
+    if reference_face is not None:
+        flip = reference_face
+    anchors = set(required)
+    constrained = anchors | set(reference)
+    criteria = dict(required=anchors, face=flip, reference=reference)
+    best, _, full = analyse(host, mod, max_shift, roles=roles, **criteria)
+    if best:
+        roles = infer(best[0].pairs, roles)
+    r.role_info = {side: {p.net: role(p.net, side, roles) for p in pins}
+                   for side, pins in (('host', host), ('module', [*mod, *cut]))}
+    host_size, mod_size = sum(not p.keyed for p in host), len(mod)
+    need = min(host_size, mod_size)
+    if need < 2:
+        r.head = '插不进去：防呆标记生效后少于两对可接触的引脚。'
+        return r
+    if full < need:
+        r.head = f'插不进去：最多只有 {full}/{need} 个脚能对上孔，请检查针距和排距。'
+        return r
+    if not best:
+        r.status = 'incompatible'
+        r.head = '找不到满足指定方向和脚对的完整插法，请核对 --expect、--face 和针距。'
+        return r
+    (r.pose, r.issues), wrong, _ = analyse(host, mod, max_shift, roles=roles, **criteria)
+    level = worst(r.issues)
+    r.notes = [f'[{LABEL[i.level] if i.level >= NOGND else "请确认"}] {i.text}'
+               for i in r.issues if level < NOGND or i.level >= NOGND]
+    if level >= NOGND and not r.pose.flip and any(p.flip and len(p.pairs) == full and lv < NOGND for lv, _, p, _ in wrong):
+        r.notes.append('另一面配对更接近预期，请检查模块脚位是否画成镜像。')
+    stacked = not required and flip is None and stacked_connectors(host, mod)
+    alternatives = [lv for lv, _, p, issues in wrong if len(p.pairs) == full and (flip is None or p.flip == flip)
+                    and (not stacked or p.flip == r.pose.flip) and constrained <= pair_ids(p.pairs)
+                    and (required or (lv, len(issues)) == (level, len(r.issues)))]
+    r.ambiguous = bool(alternatives)
+    partial = host_size != mod_size and (not required or full != mod_size)
+    inferred_flip = r.pose.flip and not r.explicit and reference_face is None
+    if r.ambiguous:
+        r.notes.append('有多个完整插法满足当前条件，请增加 --expect 脚对或指定 --face。')
+    if partial:
+        r.notes.append(f'接口有 {host_size} 个可用孔和 {mod_size} 根针，请核对未配对的引脚。')
+    if inferred_flip:
+        r.notes.append('参考姿态是背面朝上，请确认装配方向或检查脚位镜像。')
+    r.status = ('incompatible' if min([level, *alternatives]) >= NOGND else
+                'unconfirmed' if r.issues or r.ambiguous or partial or inferred_flip else 'confirmed')
+    r.pose_label = ('候选姿态' if r.ambiguous else '预期插法' if r.explicit or reference else '推定插法')
+    header = '参考插法存在严重冲突' if r.status == 'incompatible' else r.pose_label
+    r.head = f'{header}：模块{"背面朝上" if r.pose.flip else "正面朝上"}，{full}/{need} 脚对上'
+    if r.status == 'incompatible':
+        return r
+
+    if all(p.num.isdigit() for p in host + mod):
+        apart = lambda p: sum(abs(int(h.num) - int(m.num)) for h, m in p.pairs)
+        trap = [issues for lv, _, p, issues in wrong if lv >= RISK and p.flip == r.pose.flip
+                and len(p.pairs) == full and 2 * apart(p) < apart(r.pose)]
+        if trap:
+            r.notes.append(f'注意：两边的 1 脚不在同一头，照着 1 脚对 1 脚插会出问题。{trap[0][0].text}')
+    r.wrong = wrong
+    r.code = 1 if r.status == 'unconfirmed' or any(lv > OK for lv, *_ in wrong) else 0
+    clear = sum(lv == OK for lv, *_ in wrong)
+    r.summary = f'可能的插错方式：{len(wrong)} 种' + (f'，其中 {clear} 种未见异常' if clear else '')
+    if burn_count(wrong) and not reference and not (r.ambiguous or partial or inferred_flip or level >= RISK):
+        keep = [(h, m) for h, m in r.pose.pairs if (pin_id(h), pin_id(m)) in anchors]
+        keys = keying(r.pose, wrong, required=keep)
+        if keys:
+            fixed_host, fixed_mod, fixed_pose = keyed_pose(host, mod, r.pose, keys, max_shift)
+            if fixed_pose:
+                pairing = pair_ids(fixed_pose.pairs)
+                fixed_best, fixed_wrong, _ = analyse(fixed_host, fixed_mod, max_shift, roles=roles, required=required,
+                                                     face=r.pose.flip, reference=pairing)
+                if fixed_best and worst(fixed_best[1]) <= level and burn_count(fixed_wrong) < burn_count(wrong):
+                    r.keys = keys
+                    r.simulated = (pairing, burn_count(fixed_wrong), worst(fixed_best[1]))
+        if r.keys:
+            holes, cuts = zip(*r.keys)
+            names = lambda pins: '、'.join(f'{p.ref}.{p.num}' for p in pins)
+            r.advice = [f'建议：堵住主板 {names(holes)} 的孔，剪掉模块 {names(cuts)} 的针，'
+                        f'模型中高风险插法由 {burn_count(wrong)} 种降到 {r.simulated[1]} 种']
+            spare = [h for h, m in r.keys if h.net and m.net]
+            if spare:
+                r.advice.append(f'{names(spare)} 是冗余的 {"、".join(sorted({p.net for p in spare}))} 脚，剪之前请确认剩下的脚载流够用')
+        else:
+            r.advice = ['可以考虑带防呆结构的接插件（如 XH、牛角座）。']
+    return r
+
+
+# ---------- 写回嘉立创EDA ----------
+
+def lceda(*args):
+    """调用嘉立创EDA 的命令行，返回结果。"""
+    exe = os.environ.get('LCEDA_PRO') or shutil.which('lceda-pro')
+    if not exe:
+        raise InputError('找不到 lceda-pro。请安装嘉立创EDA 专业版 V4.1.118 以上，或用环境变量 LCEDA_PRO 指定它的路径')
+    command = ' '.join(args[:2]) if args[0] == 'session' else args[0]
+    timeout = int(args[args.index('--timeout') + 1]) / 1000 + 30 if '--timeout' in args else 90
+    try:
+        process = subprocess.run([exe, *args], capture_output=True, encoding='utf-8', errors='replace', timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise InputError(f'嘉立创EDA {command} 等待 {timeout:g} 秒后超时') from error
+    except OSError as error:
+        raise InputError(f'无法启动嘉立创EDA {command}：{error}') from error
+    for line in reversed(process.stdout.splitlines()):
+        if not line.lstrip().startswith('{'):
+            continue
+        try:
+            reply = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(reply, dict) or type(reply.get('ok')) is not bool:
+            continue
+        if not reply['ok']:
+            raise InputError(f'嘉立创EDA {command} 报错：{reply.get("error")}')
+        if process.returncode == 0:
+            return reply.get('value')
+        break
+    detail = (process.stderr.strip() or process.stdout.strip())[:200]
+    raise InputError(f'嘉立创EDA {command} 返回异常（退出码 {process.returncode}）：{detail or "无输出"}')
+
+
+def verify_write_back(root, path, uuid, parts, result):
+    """关闭会话后，从磁盘工程核对两份属性和丝印。"""
+    if not isinstance(result, dict) or any(type(result.get(name)) is not int for name in ('before', 'after')):
+        raise InputError(f'{path.name} 缺少完整 DRC 结果')
+    if not 0 <= result['after'] <= result['before']:
+        raise InputError(f'{path.name} 的 DRC 违规增加：{result["before"]} → {result["after"]}')
+    receipt = result.get('receipt')
+    if not isinstance(receipt, list) or len(receipt) != len(parts):
+        raise InputError(f'{path.name} 缺少防呆标记的写入记录')
+
+    pcb = documents(path.read_text(encoding='utf-8')).get(('PCB', uuid), {})
+    pages = {}
+    for page_path in (root / 'sch').rglob('*.esch2'):
+        pages.update((page_id, doc) for (kind, page_id), doc in documents(page_path.read_text(encoding='utf-8')).items()
+                     if kind == 'SCH_PAGE')
+
+    def property_value(doc, primitive):
+        comp = doc.get(('COMPONENT', primitive))
+        if comp is None:
+            return None
+        return next((item['value'] for (kind, _), item in doc.items()
+                     if kind == 'ATTR' and item['parentId'] == primitive and item['key'] == KEY),
+                    (comp.get('attrs') or {}).get(KEY))
+
+    seen = set()
+    for item in receipt:
+        ref = item['ref']
+        if ref in seen or ref not in parts or not set(parts[ref]) <= set(item['nums']):
+            raise InputError(f'{path.name} 的防呆脚写入记录不一致：{ref}')
+        seen.add(ref)
+        value = ','.join(item['nums'])
+        if property_value(pcb, item['pcbId']) != value:
+            raise InputError(f'PCB 防呆脚未落盘：{path.name} {ref}')
+        if property_value(pages.get(item['page'], {}), item['schId']) != value:
+            raise InputError(f'原理图防呆脚未落盘：{path.name} {ref}')
+        if len(item['silk']) != len(item['nums']) or any(
+                pcb.get(('STRING', silk_id), {}).get('text') != 'KEY' for silk_id in item['silk']):
+            raise InputError(f'PCB 防呆丝印未落盘：{path.name} {ref}')
+
+
+def write_back(out, marks, *, finalize=None):
+    """暂存并校验工程，成功后发布，返回 {原文件: 发布的副本文件}。
+
+    finalize(stage, copied, changes) 可补充副本并复查。copied 指向暂存文件，
+    changes 每条含发布后的 path、parts 和 DRC before/after。
+    """
+    from tempfile import TemporaryDirectory
+
+    out = Path(out)
+    if out.exists() or out.is_symlink():
+        raise InputError(f'{out} 已存在，为免覆盖请换个位置')
+    if not marks:
+        raise InputError('两块板都是引脚表，没有嘉立创EDA 工程可以写回')
+
+    destination = out.resolve()
+    projects, manifests, sources = {}, {}, {}
+    for original, parts in marks:
+        path = original.resolve()
+        root = path.parent.parent
+        if path.suffix.lower() != '.epcb2' or not path.is_file() or path.parent.name.lower() != 'pcb':
+            raise InputError(f'{original} 不在 .eprj3 工程的 pcb 目录里，没法写回')
+        if root == destination or root in destination.parents:
+            raise InputError(f'{out} 在原工程里面，请换到工程外面')
+        if root not in manifests:
+            files = list(root.glob('*.eprj3'))
+            if len(files) != 1:
+                raise InputError(f'{root} 需要恰好一个 .eprj3 工程文件才能写回')
+            manifests[root] = files[0].name
+        sources[original] = path
+        combined = projects.setdefault(root, {}).setdefault(path, {})
+        for ref, nums in parts.items():
+            combined[ref] = list(dict.fromkeys(combined.get(ref, []) + list(nums)))
+
+    lceda('doctor')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='.misplug-', dir=out.parent) as temp:
+        stage = Path(temp).resolve() / 'project'
+        stage.mkdir()
+        destinations, changes = {}, []
+        for root, boards in projects.items():
+            copy = stage / root.name
+            n = 2
+            while copy.exists():
+                copy = stage / f'{root.name}-{n}'
+                n += 1
+            shutil.copytree(root, copy)
+            project = (copy / manifests[root]).as_posix()
+            opened = lceda('open', '--path', project, '--headless', 'true')
+            if not isinstance(opened, dict) or not opened.get('sessionId'):
+                raise InputError('嘉立创EDA 未返回工程会话编号')
+            session = str(opened['sessionId'])
+            checks = []
+            failure = None
+            try:
+                for path, parts in boards.items():
+                    saved = copy / path.relative_to(root)
+                    uuids = [u for kind, u in documents(saved.read_text(encoding='utf-8')) if kind == 'PCB']
+                    if len(uuids) != 1:
+                        raise InputError(f'{path} 需要恰好一个 PCB 文档才能写回')
+                    uuid = uuids[0]
+                    done = lceda('invoke', '--session', session, '--code-file', str(Path(__file__).with_name('fix.js')),
+                                 '--args', json.dumps({'uuid': uuid, 'parts': parts, 'attr': KEY}), '--timeout', '180000')
+                    checks.append((saved, uuid, parts, done))
+                    destinations[path] = saved
+            except BaseException as error:
+                failure = error
+                raise
+            finally:
+                try:
+                    lceda('session', 'close', '--session', session, '--destroy', 'true')
+                except InputError as close_error:
+                    try:
+                        lceda('session', 'abort', '--session', session)
+                    except InputError as abort_error:
+                        raise InputError(f'{close_error}；终止临时会话也失败：{abort_error}') from failure or abort_error
+                    if failure is None:
+                        raise
+
+            for saved, uuid, parts, done in checks:
+                verify_write_back(copy, saved, uuid, parts, done)
+                changes.append({'path': out / saved.relative_to(stage), 'parts': parts,
+                                'before': done['before'], 'after': done['after']})
+
+        copied = {source: destinations[path] for source, path in sources.items()}
+        if finalize is not None:
+            finalize(stage, copied, changes)
+        published = {source: out / saved.relative_to(stage) for source, saved in copied.items()}
+        if out.exists() or out.is_symlink():
+            raise InputError(f'{out} 已存在，为免覆盖请换个位置')
+        try:
+            stage.rename(out)
+        except PermissionError:
+            if os.name != 'nt' or out.exists() or out.is_symlink():
+                raise
+            # Windows 上 EDA 关闭会话后可能仍短暂占用工程目录。
+            detached = Path(temp) / 'publish'
+            shutil.copytree(stage, detached)
+            detached.rename(out)
+
+    for change in changes:
+        if change['before'] is not None:
+            mark_text = '；'.join(f'{ref} 防呆脚 {",".join(nums)}' for ref, nums in change['parts'].items())
+            print(f'  {change["path"]}：{mark_text}；DRC 错误 {change["before"]} → {change["after"]}')
+    return published
+
+
+# ---------- 命令行 ----------
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise InputError(message)
+
+
+def parse_roles(items, host, mod):
+    roles = dict(ROLES)
+    nets = {'host': {p.net for p in host}, 'module': {p.net for p in mod}}
+    for item in items:
+        name, eq, val = (s.strip() for s in item.partition('='))
+        side, sep, net = name.partition(':')
+        scoped = sep and side in nets
+        net = net if scoped else name
+        valid = nets[side] if scoped else nets['host'] | nets['module']
+        if not eq or not net or net not in valid:
+            raise InputError(f'--role {item} 未指定可识别的网络，示例：--role module:VMOT=12V')
+        val = val.upper()
+        match = re.fullmatch(r'(\d+(?:\.\d+)?)V', val)
+        voltage = float(match[1]) if match else None
+        if not (val in ('GND', 'SIG', 'PWR') or voltage is not None and math.isfinite(voltage)):
+            raise InputError(f'--role {item} 的角色应为 GND、SIG、PWR 或电压如 5V')
+        key = (side, net) if scoped else net
+        roles[key] = ('PWR', voltage) if match else (val, None)
+    return roles
+
+
+def parse_expected(items, host, mod):
+    pairs = []
+    for item in items:
+        h, eq, m = (s.strip() for s in item.partition('='))
+        choices = [[pin_id(p) for p in pins if ref in (p.num, f'{p.ref}.{p.num}')]
+                   for ref, pins in ((h, host), (m, mod))]
+        if not eq or any(len(side) != 1 for side in choices):
+            raise InputError(f'--expect {item} 需要两侧各一个明确的引脚，示例：--expect J2.1=J1.2')
+        pairs.append((choices[0][0], choices[1][0]))
+    if any(len(set(side)) != len(pairs) for side in zip(*pairs)):
+        raise InputError('--expect 中一个引脚只能对应一个引脚')
+    return tuple(pairs)
+
+
+def print_result(r):
+    print('\n  '.join([r.head, *r.notes]))
+    if r.summary:
+        print('\n' + r.summary)
+    for lv, name, _, issues in r.wrong:
+        if lv > OK:
+            print(f'  [{LABEL[lv]}] {name}：{issues[0].text}')
+    if r.advice:
+        print('\n' + '\n  '.join(r.advice))
+    print('\n识别结果，可用 --role 指定：')
+    for side, label in (('host', '主板'), ('module', '模块')):
+        nets = r.role_info[side]
+        power = ' '.join(f'{n}({"电压待确认" if v is None else f"{v:g}V"})'
+                         for n, (k, v) in sorted(nets.items()) if k == 'PWR') or '无'
+        ground = ' '.join(sorted(n for n, (k, _) in nets.items() if k == 'GND')) or '无'
+        signal = ' '.join(sorted(n for n, (k, _) in nets.items() if k == 'SIG')) or '无'
+        print(f'  {label} 电源 {power} | 地 {ground} | 信号 {signal}')
+
+
+def check_boards(host, mod, criteria, *, removed=(), **reference):
+    cut = [p for p in mod if p.keyed] + list(removed)
+    active = [p for p in mod if not p.keyed]
+    return examine(host, active, cut=cut, **criteria, **reference)
+
+
+def fix_and_recheck(out, boards, before, criteria):
+    holes, cuts = zip(*before.keys)
+    edits = defaultdict(lambda: defaultdict(list))
+    for (path, _), pins in zip(boards, (holes, cuts)):
+        if path.suffix != '.csv':
+            for p in pins:
+                edits[path][p.ref].append(p.num)
+    module_path, _ = boards[1]
+    after, completed = None, ()
+    expected, limit, previous_level = before.simulated
+    verified_roles = {(side, net): value for side, nets in before.role_info.items() for net, value in nets.items()}
+    recheck = {**criteria, 'roles': verified_roles}
+
+    def finalize(stage, copied, changes):
+        nonlocal after, completed
+        removed = ()
+        if module_path.suffix == '.csv':
+            copied[module_path] = stage / module_path.name
+            removed = cuts
+            nums = {p.num for p in cuts}
+            with module_path.open(encoding='utf-8-sig', newline='') as f, copied[module_path].open('w', encoding='utf-8', newline='') as g:
+                rows = csv.DictReader(f)
+                table = csv.DictWriter(g, rows.fieldnames)
+                table.writeheader()
+                table.writerows(row for row in rows if row['num'].strip() not in nums)
+            changes.append(dict(path=out / module_path.name, parts={module_path.stem: sorted(nums)}, before=None, after=None))
+        host, mod = (read(str(copied[p]) + ('@' + ','.join(refs) if refs else '')) for p, refs in boards)
+        after = check_boards(host, mod, recheck, removed=removed, reference=expected, reference_face=before.pose.flip)
+        if (after.code == 2 or not after.pose or pair_ids(after.pose.pairs) != expected
+                or burn_count(after.wrong) != limit or worst(after.issues) > previous_level):
+            raise InputError('副本复查与预期的脚对或高风险姿态不一致，防呆方案未发布')
+        completed = changes
+
+    write_back(out, list(edits.items()), finalize=finalize)
+    return after, completed
+
+
+def main(argv=None):
+    ap = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('host', help='主板，如 底板.eprj3@J1,J2')
+    ap.add_argument('module', nargs='?', help='插上去的板，省略时用主板接口作为假想模块')
+    ap.add_argument('--role', action='append', default=[], metavar='[SIDE:]网络=角色',
+                    help='指定网络角色，如 VMOT=12V、host:VCC=5V、module:VCC=3.3V，可重复')
+    ap.add_argument('--expect', action='append', default=[], metavar='主板脚=模块脚',
+                    help='指定必须配对的引脚，如 J2.1=J1.2，可重复')
+    ap.add_argument('--face', choices=('front', 'back'), help='指定模块正面或背面朝上')
+    ap.add_argument('--max-shift', type=int, default=1, help='最多考虑错几个针距，默认 1')
+    ap.add_argument('--html', type=Path, metavar='文件', help='生成检查报告，可包含写回前后两阶段')
+    ap.add_argument('--fix', type=Path, metavar='目录', help='通过嘉立创EDA 将防呆方案写入工程副本并复查')
+    args = ap.parse_args(argv)
+    if args.max_shift < 0:
+        raise InputError('--max-shift 需要非负整数')
+    if args.html and args.html.suffix.lower() != '.html':
+        raise InputError('--html 需要扩展名为 .html 的文件')
+
+    specs = (args.host, args.module) if args.module else (args.host,)
+    boards = [(path.resolve(), refs) for path, refs in map(locate, specs)]
+    if args.fix and (len(boards) != 2 or boards[0][0].suffix != '.epcb2' or boards[1][0].suffix not in ('.epcb2', '.csv')):
+        raise InputError('--fix 需要明确指定主板 .eprj3 内的 PCB，以及模块 PCB 或引脚 CSV')
+    if args.fix and boards[0][0] == boards[1][0] and set(boards[0][1]) & set(boards[1][1]):
+        raise InputError('--fix 需要两个独立的插接端，主板和模块不能是同一 PCB 上的同一器件')
+
+    host = read(args.host)
+    mod = read(args.module) if args.module else host
+    criteria = dict(max_shift=args.max_shift, roles=parse_roles(args.role, host, mod),
+                    required=parse_expected(args.expect, host, mod), face=args.face)
+    result = check_boards(host, mod, criteria)
+    print_result(result)
+    after, changes = None, ()
+    if args.fix:
+        if not result.keys:
+            print('\n当前检查没有可写回的防呆方案。')
+        else:
+            print('\n写入防呆标记并复查工程副本…', flush=True)
+            after, changes = fix_and_recheck(args.fix, boards, result, criteria)
+            for change in changes:
+                if change['before'] is None:
+                    print(f'  {change["path"]}：已在模型引脚表移除 {"、".join(next(iter(change["parts"].values())))}')
+            print('\n复查副本（按防呆已实施计算）：')
+            print_result(after)
+    if args.html:
+        import report
+        title = ' ← '.join(f'{p.stem} {",".join(refs)}'.strip() for p, refs in boards)
+        args.html.write_text(report.page(title, result, after=after, changes=changes), encoding='utf-8')
+        print(f'\n网页报告：{args.html}')
+    return after.code if after else result.code
+
+
+if __name__ == '__main__':
+    try:
+        for stream in (sys.stdout, sys.stderr):
+            stream.reconfigure(encoding='utf-8')
+        sys.exit(main())
+    except (InputError, OSError) as e:
+        print(f'错误：{e}', file=sys.stderr)
+        sys.exit(3)
