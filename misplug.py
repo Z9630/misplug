@@ -398,6 +398,18 @@ def stacked_connectors(host, mod):
     return {frozenset(p.layer for p in side) for side in (host, mod)} == {frozenset([1]), frozenset([2])}
 
 
+def offset_label(gap, pitch):
+    """以俯视主板的坐标标出两个分量，避免把斜移写成轴向错位。"""
+    parts = []
+    for delta, positive, negative in ((gap.real, '右', '左'), (gap.imag, '上', '下')):
+        if abs(delta) <= 0.05 * pitch:
+            continue
+        steps = abs(delta) / pitch
+        distance = f'{round(steps)} 位' if abs(steps - round(steps)) < 0.05 else f'{abs(delta):.2f} mm'
+        parts.append(f'向{positive if delta > 0 else negative}错 {distance}')
+    return '+'.join(parts)
+
+
 def analyse(host, mod, max_shift=1, *, roles=None, required=(), face=None, reference=(), turn=None):
     """返回 (参考插法, [(等级, 名称, 姿态, 问题)] 插错方式, 最多同时对上的脚数)。"""
     all_poses, pitch = poses(host, mod, max_shift, include_faces=face is not None)
@@ -434,11 +446,8 @@ def analyse(host, mod, max_shift=1, *, roles=None, required=(), face=None, refer
         deg = round(math.degrees(cmath.phase(p.turn / best[0].turn))) % 360
         seat = min((q for q in seats if q.flip == p.flip
                     and abs(q.turn - p.turn) < 0.05), key=lambda q: abs(q.center - p.center))
-        gap = p.center - seat.center
-        off = round(abs(gap) / pitch)
-        side = '右上左下'[round(cmath.phase(gap) / (math.pi / 2)) % 4]         # 俯视主板时的方向
         name = '+'.join(s for s in ('焊反面' if p.flip != best[0].flip else '',
-                                    f'转 {deg}°' if deg else '', f'向{side}错 {off} 位' if off else '') if s)
+                                    f'转 {deg}°' if deg else '', offset_label(p.center - seat.center, pitch)) if s)
         wrong.append((worst(issues), name or '换个位置', p, issues))
     return best, sorted(wrong, key=lambda w: (-w[0], w[1])), full
 

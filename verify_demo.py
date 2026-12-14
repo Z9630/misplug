@@ -188,6 +188,16 @@ def verify_eda(run, out, name, args, expected, expected_risks, paired, *, csv_mo
                model_paired_pins=paired, host_marked_pins=marked, module_cut_pins=removed)
     print(f'[通过] {name} · 模型 {expected_risks} → 0 · {paired} 对脚 · PCB DRC 均为 0 → 0')
 
+    # 直接用落盘的同一份副本扩大窗口，禁止把再次优化后的数字当作原方案的效果。
+    refs = 'J3,J4' if csv_module else 'J2'
+    module = str(out / folder / 'a4988.csv') if csv_module else f'{copy / "pcb" / "mcu_v2_pcb.epcb2"}@J1'
+    wide_args = (f'{copy / "pcb" / "base_pcb.epcb2"}@{refs}', module, *args[2:], '--max-shift', '2')
+    row, text, report = run(name + '-wide', wide_args, 1)
+    residual = 3 if csv_module else 2
+    record_risks(row, text, report, residual)
+    require_text(name, text, '向下错 2 位' if csv_module else '向右错 1 位+向上错 1 位')
+    print(f'[通过] {name} · 同一份副本扩大至 2 个针距 · 仍有 {residual} 种高风险姿态')
+
 
 def verify(out, log, summary, use_eda):
     def run(name, args, code, **options):
@@ -263,6 +273,7 @@ def write_index(out, summary):
         'oled-voltage-unknown': 'OLED · 电压缺失', 'invalid-designator': '位号不存在',
         'missing-file': '文件不存在', 'missing-eda': '模拟缺少 EDA',
         'mcu-eda': '主控 v2 · 副本复查', 'a4988-eda': 'A4988 · 副本复查',
+        'mcu-eda-wide': '主控 v2 · 扩至两个针距', 'a4988-eda-wide': 'A4988 · 扩至两个针距',
     }
     passed = summary['status'] == 'passed'
     mode = '含 EDA 工程写回' if summary['mode'] == 'eda' else '离线检查'
@@ -290,16 +301,21 @@ def write_index(out, summary):
         risk = row.get('high_risk_candidates')
         if isinstance(risk, list):
             risk = f'{risk[0]} → {risk[1]} · 复查'
-        elif risk is not None:
+        elif 'projected_high_risk_candidates' in row:
             risk = f'{risk} → {row["projected_high_risk_candidates"]} · 模拟'
+        elif risk is not None:
+            risk = f'仍有 {risk} 种'
         project = f'<a href="{row["project_copy"]}/">查看副本</a>' if row.get('project_copy') else '—'
         body.append(f'<tr><td><a href="{href}">{title}</a></td><td>{actual} / {row["expected_exit_code"]}</td>'
                     f'<td>{risk or "—"}</td><td>{project}</td></tr>')
     body.append('</tbody></table></div><p class="mute">1 表示需复核，2 表示参考接线冲突或无法插合，'
                 '3 表示输入或运行错误。破折号表示该项未统计。</p>')
     if passed:
-        body.append('<h2>复核重点</h2><p>主控 v2 实施防呆后仍有两种错插地线不通。'
+        body.append('<h2>复核重点</h2><p>主控 v2 模拟防呆后仍有两种错插地线不通。'
                     'A4988 的信号名差异需要对照原理图。两项写回复查的预期退出码均为 1。</p>')
+        if summary['mode'] == 'eda':
+            body.append('<p class="box lv3">高风险降至 0 适用于默认一个针距。保持同一份防呆方案，'
+                        '将范围扩大到两个针距后，主控仍有 2 种、A4988 仍有 3 种高风险姿态。</p>')
     style = STYLE + 'body{max-width:880px}h1{font-size:32px;margin:10px 0}table{width:100%}td,th{padding:9px 6px;white-space:nowrap}a{color:var(--SIG)}.mute{margin-top:12px}'
     page = ('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
             f'<title>misplug · {status}</title><style>{style}</style><body>' + '\n'.join(body) + '</body></html>')

@@ -152,7 +152,7 @@ def test_keying_replays_offsets_even_if_full_reverse_is_blocked():
     assert len(keys) == 1 and simulation[1] == 1 and stats['tested'] == 5
 
 
-def brute_force(host, mod):
+def brute_force(host, mod, radius=1):
     """不共用 misplug 的任何代码：把脚放到 2.54 mm 的格子上，穷举 8 种朝向和所有平移。"""
     def grid(pins):
         x0, y0 = min(p.at.real for p in pins), min(p.at.imag for p in pins)
@@ -178,8 +178,10 @@ def brute_force(host, mod):
     deepest = max(sizes)
     def seat(pairs):
         return len(pairs) == full or (len(pairs) == deepest and clear(pairs))
+    offsets = [(x, y) for x in range(-radius, radius + 1) for y in range(-radius, radius + 1)
+               if x*x + y*y <= radius*radius]
     return {v for hits in found.values() for (dx, dy), v in hits.items()
-            if clear(v) and any(seat(hits.get((dx + i, dy + j), ())) for i, j in ((0, 0), (0, 1), (1, 0), (0, -1), (-1, 0)))}
+            if clear(v) and any(seat(hits.get((dx + i, dy + j), ())) for i, j in offsets)}
 
 
 def test_no_pose_is_missed():
@@ -219,6 +221,12 @@ def test_demo_keys_block_each_original_burn_and_preserve_reference():
         assert [lv for lv, *_ in checked.wrong] == ([NOGND, NOGND, OK] if refs == 'J2' else [])
         if refs == 'J2':
             assert '另有 2 种错插需要复核' in ' '.join(r.advice)
+        wide = examine(fixed_host, fixed_mod, max_shift=2, reference=r.simulated[0], reference_face=r.pose.flip, **options)
+        expanded = {frozenset(p.pairs) for p in poses(fixed_host, fixed_mod, 2)[0]}
+        assert expanded == brute_force(fixed_host, fixed_mod, 2) and actual < expanded
+        assert misplug.burn_count(wide.wrong) == (2 if refs == 'J2' else 3)
+        if refs == 'J2':
+            assert any(lv == BURN and label == '向右错 1 位+向上错 1 位' for lv, label, *_ in wide.wrong)
 
 
 def faults(mod):
