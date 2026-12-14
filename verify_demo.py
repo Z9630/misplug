@@ -1,0 +1,360 @@
+"""运行 misplug 参赛案例，在新目录生成可复核的报告与验证记录。"""
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from html import escape
+
+import misplug
+from report import STYLE
+
+
+HERE = Path(__file__).resolve().parent
+CASES = HERE / 'cases'
+PROJECT = CASES / 'misplug-demo'
+PCB = 'cases/misplug-demo/pcb'
+BASE = f'{PCB}/base_pcb.epcb2'
+MCU = ('--face', 'front', '--expect', 'J2.1=J1.2', '--expect', 'J2.12=J1.11')
+DRIVER = (f'{BASE}@J3,J4', 'cases/a4988.csv', '--role', 'module:VMOT=12V', '--role', 'module:VDD=3.3V')
+OLED = ('--face', 'front', '--expect', 'J6.1=1')
+
+
+class VerificationError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise VerificationError(message)
+
+
+def source_hashes():
+    files = [p for p in PROJECT.rglob('*') if p.is_file()] + list(CASES.glob('*.csv'))
+    require((PROJECT / 'misplug-demo.eprj3').is_file(), '缺少示例工程')
+    return {p.relative_to(HERE).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(files)}
+
+
+def check_boards(log):
+    with tempfile.TemporaryDirectory(prefix='misplug-drc-') as stage:
+        copy = shutil.copytree(PROJECT, Path(stage) / PROJECT.name)
+        opened = misplug.lceda('open', '--path', (copy / 'misplug-demo.eprj3').as_posix(), '--headless', 'true')
+        require(isinstance(opened, dict) and opened.get('sessionId'), '未取得 DRC 会话编号')
+        session = str(opened['sessionId'])
+        try:
+            rows = misplug.lceda('invoke', '--session', session, '--code-file', str(HERE / 'verify_drc.js'),
+                                 '--timeout', '180000')
+            print('DRC', json.dumps(rows, ensure_ascii=False), file=log, flush=True)
+            return rows
+        finally:
+            try:
+                misplug.lceda('session', 'close', '--session', session, '--destroy', 'true')
+            except misplug.InputError:
+                misplug.lceda('session', 'abort', '--session', session)
+                raise
+
+
+def verify_drc(log, summary):
+    print('正在检查三块示例板的原理图及 PCB…', flush=True)
+    for attempt in range(2):
+        try:
+            rows = check_boards(log)
+            break
+        except misplug.InputError as error:
+            if attempt or 'REQUEST_TIMEOUT' not in str(error):
+                raise
+            # 仅读取一次性副本，原会话已经关闭。另建工程与会话，保留首次失败详情。
+            summary['drc_first_timeout'] = str(error)
+            print(error, file=log, flush=True)
+            print('首次检查超时，换用新副本重试一次。', flush=True)
+    summary['board_drc'] = rows
+    profile = json.loads((PROJECT / 'misplug-demo.eprj3').read_text(encoding='utf-8'))['profile']
+    expected = {(s['name'], page_id, pcb_id) for sid, s in profile['schematics'].items()
+                for page_id, page in profile['sheets'].items() if page['schematic_uuid'] == sid
+                for pcb_id, pcb in profile['pcbs'].items() if pcb['board'] == s['board']}
+    require(isinstance(rows, list) and len(rows) == len(expected) == 3 and all(isinstance(r, dict) for r in rows)
+            and {(r.get('board'), r.get('page_id'), r.get('pcb_id')) for r in rows} == expected,
+            'DRC 覆盖范围与示例工程不符')
+    for row in rows:
+        require(all(type(row.get(field)) is int and row[field] == 0
+                    for field in ('sch_errors', 'sch_warnings', 'pcb_violations')), f'DRC 检查未通过：{row}')
+        print(f'[通过] {row["board"]} · 原理图 0 错误 0 警告 · PCB 0 违规')
+
+
+def run_case(out, log, records, name, args, expected, *, report=True, fix=None, env=None):
+    report_path = out / f'{name}.html' if report else None
+    command = [sys.executable, '-B', 'misplug.py', *args]
+    if report_path:
+        command += ['--html', str(report_path)]
+    if fix:
+        command += ['--fix', str(out / fix)]
+        if env is None:
+            print(f'正在验证 {name} 的 EDA 写回…', flush=True)
+        else:
+            print('模拟无 EDA 环境（仅本次调用清空 PATH 和 LCEDA_PRO）', file=log)
+    row = {'id': name, 'expected_exit_code': expected, 'exit_code': None}
+    records.append(row)
+
+    print(f'\n== {name} ==\n> {subprocess.list2cmdline(command)}', file=log, flush=True)
+    try:
+        result = subprocess.run(command, cwd=HERE, env=env, capture_output=True, encoding='utf-8', errors='replace',
+                                timeout=480 if fix else 60, check=False)
+    except subprocess.TimeoutExpired as error:
+        for captured in (error.stdout, error.stderr):
+            if captured:
+                print(captured.decode('utf-8', 'replace') if isinstance(captured, bytes) else captured, file=log)
+        raise VerificationError(f'{name} 运行超时') from error
+    print(result.stdout.rstrip(), file=log)
+    if result.stderr:
+        print(result.stderr.rstrip(), file=log)
+    print(f'实际退出码 {result.returncode}，预期 {expected}', file=log, flush=True)
+    row['exit_code'] = result.returncode
+    require(result.returncode == expected, f'{name} 退出码 {result.returncode}，预期 {expected}')
+    rendered = ''
+    if report_path:
+        require(report_path.is_file(), f'{name} 未生成 HTML 报告')
+        rendered = report_path.read_text(encoding='utf-8')
+        require('<!doctype html>' in rendered and '逐脚对照表' in rendered, f'{name} 的 HTML 报告不完整')
+        row['report'] = report_path.name
+    return row, result.stdout + result.stderr, rendered
+
+
+def require_text(case, output, *pieces):
+    for piece in pieces:
+        require(piece in output, f'{case} 未找到证据「{piece}」')
+
+
+def record_risks(row, output, report, count, *, projected=None):
+    name = row['id']
+    found = sum(line.strip().startswith('[高风险] ') for line in output.splitlines())
+    require(found == count, f'{name} 输出 {found} 种高风险插法，预期 {count} 种')
+    require_text(name, report, f'其中 {count} 种存在高风险')
+    row['high_risk_candidates'] = found
+    if projected is not None:
+        require_text(name, output, f'模型中高风险插法由 {count} 种降到 {projected} 种')
+        row['projected_high_risk_candidates'] = projected
+
+
+def csv_rows(path):
+    with path.open(encoding='utf-8-sig', newline='') as source:
+        return {row['num']: row for row in csv.DictReader(source)}
+
+
+def verify_eda(run, out, name, args, expected, expected_risks, paired, *, csv_module=False):
+    folder = f'{name}-project'
+    row, text, report = run(name, args, expected, fix=folder)
+    before, separator, after = text.partition('复查副本（按防呆已实施计算）')
+    require(separator, f'{name} 未执行副本复查')
+    require(sum(line.strip().startswith('[高风险] ') for line in before.splitlines()) == expected_risks,
+            f'{name} 写回前的高风险候选数应为 {expected_risks}')
+    require(not any(line.strip().startswith('[高风险] ') for line in after.splitlines()),
+            f'{name} 复查仍存在高风险')
+    require_text(name, after, f'{paired}/{paired} 脚对上')
+    if not csv_module:
+        require_text(name, after, '可能的插错方式：3 种', '焊反面+向下错 1 位', '焊反面+转 180°+向右错 1 位')
+        require(after.count('两块板的地没有接到一起') == 2, 'MCU 复查必须保留两种地线未连通的错插警告')
+    require_text(name, report, '写回前检查', '写回后复查', f'{expected_risks} → 0', '实际装配时需实施')
+    drc = {board: [int(initial), int(checked)] for board, initial, checked in
+           re.findall(r'(?m)[\\/]([^\\/\r\n]+\.epcb2)：[^\r\n]+；DRC 错误 (\d+) → (\d+)$', text)}
+    expected_drc = {'base_pcb.epcb2': [0, 0]}
+    if not csv_module:
+        expected_drc['mcu_v2_pcb.epcb2'] = [0, 0]
+    require(drc == expected_drc, f'{name} 的 PCB DRC 计数不符合预期：{drc}')
+
+    copy = out / folder / PROJECT.name
+    require((copy / 'misplug-demo.eprj3').is_file(), f'{name} 缺少工程副本')
+    host = misplug.read(f'{copy / "pcb" / "base_pcb.epcb2"}@{"J3,J4" if csv_module else "J2"}')
+    marked = [f'{p.ref}.{p.num}' for p in host if p.keyed]
+    require(sorted(marked) == (['J4.2'] if csv_module else ['J2.2', 'J2.7']), f'{name} 主板标记与建议不一致')
+    if csv_module:
+        original = csv_rows(CASES / 'a4988.csv')
+        remaining = csv_rows(out / folder / 'a4988.csv')
+        removed = sorted(original.keys() - remaining.keys())
+        require(removed == ['R2'] and all(original.get(pin) == data for pin, data in remaining.items()),
+                f'{name} 的 CSV 副本与主板防呆标记数量不符或修改了保留脚位')
+    else:
+        module = misplug.read(f'{copy / "pcb" / "mcu_v2_pcb.epcb2"}@J1')
+        removed = [f'{p.ref}.{p.num}' for p in module if p.keyed]
+        require(sorted(removed) == ['J1.1', 'J1.8'], f'{name} 模块标记与建议不一致')
+    row.update(project_copy=folder, high_risk_candidates=[expected_risks, 0], drc=drc,
+               model_paired_pins=paired, host_marked_pins=marked, module_cut_pins=removed)
+    print(f'[通过] {name} · 模型 {expected_risks} → 0 · {paired} 对脚 · PCB DRC 均为 0 → 0')
+
+
+def verify(out, log, summary, use_eda):
+    def run(name, args, code, **options):
+        return run_case(out, log, summary['cases'], name, args, code, **options)
+
+    mcu_v1 = (f'{BASE}@J2', f'{PCB}/mcu_v1_pcb.epcb2@J1', *MCU)
+    mcu_v2 = (f'{BASE}@J2', f'{PCB}/mcu_v2_pcb.epcb2@J1', *MCU)
+    row, text, html = run('mcu-v1', mcu_v1, 2)
+    pair = 'J2.1 12V ↔ J1.2 GND'
+    require_text(row['id'], text, pair, '镜像')
+    require_text(row['id'], html, pair)
+    print(f'[通过] MCU v1 · 退出码 2 · 镜像风险 · {pair}')
+
+    row, text, html = run('mcu-v2', mcu_v2, 1)
+    require_text(row['id'], text, '预期插法', '12/12 脚对上')
+    record_risks(row, text, html, 14, projected=0)
+    print('[通过] MCU v2 · 退出码 1 · 12 对脚 · 防呆模拟 14 → 0')
+
+    row, text, html = run('a4988', DRIVER, 1)
+    pair = 'J4.1 12V ↔ a4988.L8 DIR'
+    require_text(row['id'], text, f'转 180°：12V 灌进信号脚：{pair}')
+    require_text(row['id'], html, pair)
+    record_risks(row, text, html, 10, projected=0)
+    print(f'[通过] A4988 · 退出码 1 · 反插 {pair} · 防呆模拟 10 → 0')
+
+    row, text, html = run('a4988-180', (*DRIVER, '--face', 'front', '--turn', '180'), 2)
+    require_text(row['id'], text, '180°（指定）', '参考插法存在严重冲突', pair)
+    require_text(row['id'], html, '参考角度 180°', pair)
+    print('[通过] A4988 · 锁定正面 180° · 参考接线冲突')
+
+    row, text, html = run('oled-vcc', (f'{BASE}@J6', 'cases/oled_vcc.csv', *OLED, '--role', 'module:VCC=3.3V'), 2)
+    pair = 'J6.2 3V3 ↔ oled_vcc.2 GND'
+    require_text(row['id'], text, pair)
+    require_text(row['id'], html, pair)
+    print(f'[通过] OLED VCC 在前 · 退出码 2 · {pair}')
+
+    oled_gnd = (f'{BASE}@J6', 'cases/oled_gnd.csv', *OLED)
+    row, text, html = run('oled-gnd', (*oled_gnd, '--role', 'module:VCC=3.3V'), 1)
+    require_text(row['id'], text, '4/4 脚对上', 'VCC(3.3V)')
+    require_text(row['id'], html, 'VCC（3.3 V）')
+    print('[通过] OLED GND 在前 · 退出码 1 · 参考姿态 4 对脚配合，其他候选仍需复核')
+
+    row, text, html = run('oled-voltage-unknown', oled_gnd, 1)
+    require_text(row['id'], text, '电压不明，请核对能否相连')
+    require_text(row['id'], html, 'VCC（电压未知）')
+    print('[通过] OLED 电压未设置 · 退出码 1 · 提示复核 VCC')
+
+    row, text, _ = run('invalid-designator', (f'{BASE}@J999', f'{PCB}/mcu_v2_pcb.epcb2@J1'), 3, report=False)
+    require_text(row['id'], text, '没有 J999')
+    print('[通过] 输入错误 · 退出码 3 · 定位到不存在的位号 J999')
+
+    row, text, _ = run('missing-file', (f'{BASE}@J2', 'missing-board.epcb2@J1'), 3, report=False)
+    require_text(row['id'], text, '找不到', 'missing-board.epcb2')
+    print('[通过] 输入错误 · 找不到文件')
+    row, text, _ = run('missing-eda', mcu_v2, 3, report=False, fix='no-eda-project',
+                       env={**os.environ, 'PATH': '', 'LCEDA_PRO': ''})
+    require_text(row['id'], text, '找不到 lceda-pro')
+    require(not (out / 'no-eda-project').exists(), '客户端不可用时留下了不完整副本')
+    print('[通过] 模拟 EDA 不可用 · 未发布副本')
+
+    if use_eda:
+        summary['eda_bridge_version'] = misplug.lceda('doctor').get('bridgeVersion')
+        verify_drc(log, summary)
+        verify_eda(run, out, 'mcu-eda', mcu_v2, 1, 14, 10)
+        verify_eda(run, out, 'a4988-eda', DRIVER, 1, 10, 15, csv_module=True)
+
+
+def write_index(out, summary):
+    labels = {
+        'mcu-v1': '主控 v1 · 镜像接线', 'mcu-v2': '主控 v2 · 防呆模拟',
+        'a4988': 'A4988 · 枚举错插', 'a4988-180': 'A4988 · 锁定 180°',
+        'oled-vcc': 'OLED · VCC 在前', 'oled-gnd': 'OLED · GND 在前',
+        'oled-voltage-unknown': 'OLED · 电压缺失', 'invalid-designator': '位号不存在',
+        'missing-file': '文件不存在', 'missing-eda': '模拟缺少 EDA',
+        'mcu-eda': '主控 v2 · 副本复查', 'a4988-eda': 'A4988 · 副本复查',
+    }
+    passed = summary['status'] == 'passed'
+    mode = '含 EDA 工程写回' if summary['mode'] == 'eda' else '离线检查'
+    count = len(summary['cases'])
+    status = f'{count} 项符合预期' if passed else '验收中断'
+    links = '<a href="terminal.log">终端记录</a>　<a href="summary.json">数据与文件校验</a>'
+    body = [f'<header>misplug　/　{mode}　·　Python {summary["python_version"]}</header>',
+            f'<h1>{status}</h1><p>{links}</p>']
+    if not passed:
+        body.append(f'<p class="box lv5">{escape(summary["error"])}</p>')
+    else:
+        if summary.get('board_drc'):
+            bridge = escape(str(summary.get('eda_bridge_version') or '版本未知'))
+            body.append(f'<p class="box lv0">嘉立创 EDA {bridge}　·　底板及两版主控板的原理图与 PCB 均通过 DRC。'
+                        '两次写回均未新增 PCB 违规。</p>')
+        size = len(summary['source_sha256']['before'])
+        body.append(f'<p class="mute">{size} 个输入文件校验一致。验收通过表示诊断符合预期。'
+                    '高风险计数仅限当前模型，实际装配还需验证。</p>')
+    body.append('<h2>案例与证据</h2><div style="overflow:auto"><table><thead><tr><th>查看报告</th>'
+                '<th>退出码 / 预期</th><th>高风险姿态</th><th>工程副本</th></tr></thead><tbody>')
+    for row in summary['cases']:
+        title = labels[row['id']]
+        href = row.get('report', 'terminal.log')
+        actual = row['exit_code'] if row['exit_code'] is not None else '未完成'
+        risk = row.get('high_risk_candidates')
+        if isinstance(risk, list):
+            risk = f'{risk[0]} → {risk[1]} · 复查'
+        elif risk is not None:
+            risk = f'{risk} → {row["projected_high_risk_candidates"]} · 模拟'
+        project = f'<a href="{row["project_copy"]}/">查看副本</a>' if row.get('project_copy') else '—'
+        body.append(f'<tr><td><a href="{href}">{title}</a></td><td>{actual} / {row["expected_exit_code"]}</td>'
+                    f'<td>{risk or "—"}</td><td>{project}</td></tr>')
+    body.append('</tbody></table></div><p class="mute">1 表示需复核，2 表示参考接线冲突或无法插合，'
+                '3 表示输入或运行错误。破折号表示该项未统计。</p>')
+    if passed:
+        body.append('<h2>复核重点</h2><p>主控 v2 实施防呆后仍有两种错插地线不通。'
+                    'A4988 的信号名差异需要对照原理图。两项写回复查的预期退出码均为 1。</p>')
+    style = STYLE + 'body{max-width:880px}h1{font-size:32px;margin:10px 0}table{width:100%}td,th{padding:9px 6px;white-space:nowrap}a{color:var(--SIG)}.mute{margin-top:12px}'
+    page = ('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+            f'<title>misplug · {status}</title><style>{style}</style><body>' + '\n'.join(body) + '</body></html>')
+    (out / 'index.html').write_text(page, encoding='utf-8')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, help='在新目录保留证据，默认创建并保留系统临时目录')
+    parser.add_argument('--eda', action='store_true', help='同时通过本机嘉立创 EDA 专业版验证两次写回')
+    args = parser.parse_args()
+    if args.out is None:
+        out = Path(tempfile.mkdtemp(prefix='misplug-demo-'))
+    else:
+        out = args.out.resolve()
+        if CASES == out or CASES in out.parents:
+            parser.error('输出目录必须位于样例目录之外')
+        try:
+            out.mkdir(parents=True)
+        except OSError as error:
+            parser.error(f'无法创建新输出目录：{error}')
+
+    summary = {'status': 'failed', 'mode': 'eda' if args.eda else 'offline',
+               'python_version': platform.python_version(), 'cases': [], 'terminal_log': 'terminal.log'}
+    print(f'证据目录：{out}')
+    with (out / 'terminal.log').open('w', encoding='utf-8') as log:
+        print(f'Python {summary["python_version"]} · {summary["mode"]}', file=log)
+        try:
+            before = source_hashes()
+            summary['source_sha256'] = {'before': before, 'unchanged': None}
+            try:
+                verify(out, log, summary, args.eda)
+            finally:
+                after = source_hashes()
+                summary['source_sha256']['unchanged'] = (after == before)
+                if after != before:
+                    summary['source_sha256']['after'] = after
+                    raise VerificationError('样例工程或引脚表的 SHA-256 发生变化')
+                print(f'[通过] 样例输入 SHA-256 校验一致（{len(before)} 个文件）')
+                print(f'样例输入 SHA-256 校验一致（{len(before)} 个文件）', file=log)
+            summary['status'] = 'passed'
+        except (VerificationError, misplug.InputError, OSError) as error:
+            summary['error'] = str(error)
+            print(f'[失败] {error}', file=sys.stderr)
+            print(f'[失败] {error}', file=log)
+    (out / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    write_index(out, summary)
+    if summary['status'] == 'failed':
+        print('请查看证据目录中的 terminal.log 和 summary.json', file=sys.stderr)
+        return 1
+    print(f'验证通过 · {len(summary["cases"])} 项 · {out}')
+    return 0
+
+
+if __name__ == '__main__':
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding='utf-8')
+    sys.exit(main())
