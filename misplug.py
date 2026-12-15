@@ -422,7 +422,8 @@ def judge(pose, roles=None, required=()):
                     hit = [next(link for link in links if ('PWR', v) in pair_roles(link))
                            for v in (min(known), max(known))]
             elif clash == ('PWR',):
-                hit = [link for link in links if ('PWR', None) in pair_roles(link)]
+                unknown = [link for link in links if ('PWR', None) in pair_roles(link)]
+                hit = [link for link in unknown if len(set(pair_roles(link))) > 1] or unknown   # 先举 VCC ↔ 12V，再举 VCC ↔ VCC
             else:
                 hit = [l for l in links if {k for k, _ in pair_roles(l)} >= set(clash)]
                 if not hit:

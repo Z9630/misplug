@@ -294,6 +294,9 @@ def test_rpi40_power_evidence_and_indirect_voltage_conflict():
     pairs = list(zip(header('SDA', '5V', '3V3'), header('X', 'X', 'X')))
     issue = judge(misplug.Pose(False, 1, 0, pairs))[0]
     assert issue.level == BURN and '经同一网络' in issue.text and {h.net for h, _ in issue.pairs} == {'5V', '3V3'}
+    pairs = list(zip(header('VCC', 'VCC', '12V', 'GND'), header('VCC', '12V', 'VCC', 'GND')))
+    issue = judge(misplug.Pose(False, 1, 0, pairs))[0]
+    assert issue.level == misplug.UNSURE and all({h.net, m.net} == {'VCC', '12V'} for h, m in issue.pairs)
 
 
 def faults(mod):
