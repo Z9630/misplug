@@ -184,16 +184,31 @@ def poses(host, mod, max_shift=1, *, include_faces=False):
     return [p._replace(pairs=[(host[j], mod[i]) for j, i in p.pairs]) for p in found], pitch
 
 
-def match_pins(holes, pins, pitch):
+def hole_grid(holes, pitch):
+    """孔按针距分格。离一根针不到一个针距的孔，都在它所在格和周围 8 格里。返回 (格子, 格号范围)。"""
+    grid = defaultdict(list)
+    for j, (at, _) in enumerate(holes):
+        grid[round(at.real / pitch), round(at.imag / pitch)].append(j)
+    xs, ys = [x for x, _ in grid], [y for _, y in grid]
+    return grid, (min(xs) - 1, max(xs) + 1, min(ys) - 1, max(ys) + 1)
+
+
+def match_pins(holes, pins, pitch, grid=None):
     """固定姿态下一孔只配一针。返回 (孔下标, 针下标)，有针撞上插座或共用孔则返回 None。"""
+    grid, (x0, x1, y0, y1) = grid or hole_grid(holes, pitch)
     candidates = {}
     for i, pin in enumerate(pins):
-        distances = [(abs(at - pin), j) for j, (at, _) in enumerate(holes)]
+        x, y = round(pin.real / pitch), round(pin.imag / pitch)
+        if not (x0 <= x <= x1 and y0 <= y <= y1):
+            continue                               # 离所有孔都超过一个针距，悬在接插件外面
+        # 只看周围 9 格：判断用到的距离（TOL、0.75 针距）都小于一个针距
+        distances = [(abs(holes[j][0] - pin), j) for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                     for j in grid.get((x + dx, y + dy), ())]
         nearby = sorted((d, j) for d, j in distances if d <= TOL and not holes[j][1])
         if nearby:
             candidates[i] = [j for _, j in nearby]
         else:
-            nearest = min(d for d, _ in distances)
+            nearest = min((d for d, _ in distances), default=math.inf)
             if nearest <= TOL or nearest < 0.75 * pitch:
                 return None
 
@@ -227,27 +242,29 @@ def fits(holes, pins, max_shift, *, include_faces=False):
     pitch = min((d for i, a in enumerate(H) for b in H[:i] if (d := abs(a - b)) > TOL), default=0)
     if not pitch:
         return [], 0
-    found = {}
+    # ponytail: 逐个试所有能把一对相邻针放进一对孔的摆法，摆法数约为针数×孔数，80~96 针约 6~7 秒；
+    # 要更快就只在完整插入的姿态附近试平移
+    found, gaps, grid = {}, {}, hole_grid(holes, pitch)
     for flip in (False, True):
         P = [at.conjugate() if flip else at for at in pins]
         mid = sum(P) / len(P)
         tried = set()
         for a, b in neighbours(P):
-            for h in H:
-                for k in H:
-                    if h == k or abs(abs(h - k) - abs(a - b)) > TOL:
-                        continue
-                    turn = (k - h) / (b - a)
-                    turn /= abs(turn)
-                    shift = h - turn * a
-                    key = tuple(round(v, 1) for v in (turn.real, turn.imag, shift.real, shift.imag))
-                    if key in tried:
-                        continue
-                    tried.add(key)
-                    pairs = match_pins(holes, [turn * q + shift for q in P], pitch)
-                    if pairs and len(pairs) > 1:
-                        matched = (flip if include_faces else None, frozenset(pairs))
-                        found.setdefault(matched, Pose(flip, turn, turn * mid + shift, pairs))
+            d = abs(a - b)
+            if d not in gaps:                      # 同样间距的孔对只找一次
+                gaps[d] = [(h, k) for h in H for k in H if h != k and abs(abs(h - k) - d) <= TOL]
+            for h, k in gaps[d]:
+                turn = (k - h) / (b - a)
+                turn /= abs(turn)
+                shift = h - turn * a
+                key = (round(turn.real, 1), round(turn.imag, 1), round(shift.real, 1), round(shift.imag, 1))
+                if key in tried:
+                    continue
+                tried.add(key)
+                pairs = match_pins(holes, [turn * q + shift for q in P], pitch, grid)
+                if pairs and len(pairs) > 1:
+                    matched = (flip if include_faces else None, frozenset(pairs))
+                    found.setdefault(matched, Pose(flip, turn, turn * mid + shift, pairs))
     if not found:
         return [], pitch
     full = max(len(p.pairs) for p in found.values())
@@ -469,7 +486,7 @@ def burn_count(wrong):
 
 
 def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=()):
-    """比较最多两对可牺牲脚。每个候选都重新枚举并核对预期连接和风险。"""
+    """比较最多两对可牺牲脚。候选按重放下限排序，逐一重新枚举并核对预期连接和风险。"""
     expected, original_issues = best
     required = set(required)
     live = Counter((h.net, m.net) for h, m in expected.pairs if h.net and m.net)
@@ -486,8 +503,24 @@ def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=()):
                       key=lambda p: (cost(p), pin_id(p[0]), pin_id(p[1])))
     touched = {p for lv, _, pose, _ in wrong if lv == BURN for pair in pose.pairs for p in pair}
     baseline = burn_count(wrong)
-    search = {'tested': 0, 'verified': 0, 'fit_rejected': 0, 'risk_rejected': 0}
-    best_score, chosen, simulation = None, [], None
+    rejudged = {}
+
+    def replay(keys):
+        """把原有错插逐一按这组防呆重放：{剩下的脚对: (原等级, 现等级)}，挡住的和不足两对的不算。"""
+        blocked, clipped = map(set, zip(*keys))
+        out = {}
+        for lv, _, pose, _ in wrong:
+            surviving = [(h, m) for h, m in pose.pairs if m not in clipped]
+            if len(surviving) < 2 or any(h in blocked for h, _ in surviving):
+                continue
+            mapping = pair_ids(surviving)
+            if mapping not in rejudged:
+                rejudged[mapping] = lv if len(surviving) == len(pose.pairs) else worst(
+                    judge(pose._replace(pairs=surviving), roles, required))
+            out[mapping] = max(lv, out.get(mapping, (OK, OK))[0]), rejudged[mapping]
+        return out
+
+    candidates = []
     for size in range(1, min(2, len(expected.pairs) - 2) + 1):
         for keys in combinations(eligible, size):
             if not any(h in touched or m in touched for h, m in keys):
@@ -495,50 +528,45 @@ def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=()):
             removed = Counter((h.net, m.net) for h, m in keys if h.net and m.net)
             if any(count == live[link] for link, count in removed.items()):
                 continue
-            search['tested'] += 1
-            fixed_host, fixed_mod, fixed_pose = keyed_pose(host, mod, expected, keys, max_shift)
-            if fixed_pose is None:
-                search['fit_rejected'] += 1
-                continue
-            pairing = pair_ids(fixed_pose.pairs)
-            fixed_best, fixed_wrong, _ = analyse(fixed_host, fixed_mod, max_shift, roles=roles, required=required,
-                                                 face=expected.flip, reference=pairing)
-            if fixed_best is None or worst(fixed_best[1]) > worst(original_issues):
-                search['fit_rejected'] += 1
-                continue
-            remaining = burn_count(fixed_wrong)
-            if remaining >= baseline:
-                search['risk_rejected'] += 1
-                continue
-
-            blocked, clipped = map(set, zip(*keys))
-            prior = {}
-            checked = {pair_ids(p.pairs) for _, _, p, _ in fixed_wrong}
-            hidden = False
-            # 堵孔可能挡住某方向的正插，却仍允许这个方向错一位。
-            # 复算的搜索中心会改变，必须逐一重放原姿态，不能把移出窗口算成消除。
-            for lv, _, pose, _ in wrong:
-                surviving = [(h, m) for h, m in pose.pairs if m not in clipped]
-                if len(surviving) < 2 or any(h in blocked for h, _ in surviving):
-                    continue
-                mapping = pair_ids(surviving)
-                prior[mapping] = max(lv, prior.get(mapping, OK))
-                if mapping not in checked and worst(judge(pose._replace(pairs=surviving), roles, required)) >= RISK:
-                    hidden = True
-                    break
-            if hidden or any(lv >= RISK and lv > prior.get(pair_ids(pose.pairs), OK)
-                             for lv, _, pose, _ in fixed_wrong):
-                search['risk_rejected'] += 1
-                continue
-
-            search['verified'] += 1
-            score = remaining, size, tuple(sorted(map(cost, keys), reverse=True))
-            if best_score is None or score < best_score:
-                best_score, chosen = score, list(keys)
-                simulation = pairing, remaining, worst(fixed_best[1])
-                search['other_warnings'] = [name for level, name, *_ in fixed_wrong if OK < level < BURN]
-        if best_score is not None and best_score[0] == 0:
+            replayed = replay(keys)
+            # 通过验证的方案必须保留重放中仍有风险的每一种错插，所以剩下的高风险只会比 floor 多
+            floor = sum(now == BURN for _, now in replayed.values())
+            bound = floor, size, tuple(sorted(map(cost, keys), reverse=True))
+            candidates.append((bound, len(candidates), keys, replayed))
+    search = {'candidates': len(candidates), 'tested': 0, 'verified': 0, 'fit_rejected': 0, 'risk_rejected': 0}
+    best_score, chosen, simulation = None, [], None
+    # 按下限从小到大完整复算；剩下的下限都不可能更好时就停，选出的方案与逐个复算相同
+    for bound, index, keys, replayed in sorted(candidates, key=lambda c: c[:2]):
+        if bound[0] >= baseline or best_score and (bound, index) >= best_score:
             break
+        search['tested'] += 1
+        fixed_host, fixed_mod, fixed_pose = keyed_pose(host, mod, expected, keys, max_shift)
+        if fixed_pose is None:
+            search['fit_rejected'] += 1
+            continue
+        pairing = pair_ids(fixed_pose.pairs)
+        fixed_best, fixed_wrong, _ = analyse(fixed_host, fixed_mod, max_shift, roles=roles, required=required,
+                                             face=expected.flip, reference=pairing)
+        if fixed_best is None or worst(fixed_best[1]) > worst(original_issues):
+            search['fit_rejected'] += 1
+            continue
+        remaining = burn_count(fixed_wrong)
+        if remaining >= baseline:
+            search['risk_rejected'] += 1
+            continue
+        checked = {pair_ids(p.pairs) for _, _, p, _ in fixed_wrong}
+        # 堵孔可能挡住某方向的正插，却仍允许这个方向错一位。
+        # 复算的搜索中心会改变，必须逐一重放原姿态，不能把移出窗口算成消除。
+        if any(now >= RISK and mapping not in checked for mapping, (_, now) in replayed.items()) or any(
+                lv >= RISK and lv > replayed.get(pair_ids(pose.pairs), (OK, OK))[0] for lv, _, pose, _ in fixed_wrong):
+            search['risk_rejected'] += 1
+            continue
+        search['verified'] += 1
+        score = (remaining, *bound[1:]), index
+        if best_score is None or score < best_score:
+            best_score, chosen = score, list(keys)
+            simulation = pairing, remaining, worst(fixed_best[1])
+            search['other_warnings'] = [name for level, name, *_ in fixed_wrong if OK < level < BURN]
     return chosen, simulation, search
 
 
@@ -625,16 +653,20 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=
             names = lambda pins: '、'.join(f'{p.ref}.{p.num}' for p in pins)
             r.advice = [f'建议：堵住主板 {names(holes)} 的孔，剪掉模块 {names(cuts)} 的针，'
                         f'模型中高风险插法由 {burn_count(wrong)} 种降到 {r.simulated[1]} 种',
-                        f'复算 {r.search["tested"]} 个防呆方案，{r.search["verified"]} 个保留预期连接并降低高风险。']
+                        f'比较 {r.search["candidates"]} 个防呆方案，完整复算 {r.search["tested"]} 个，'
+                        f'{r.search["verified"]} 个保留预期连接并降低高风险。']
             pending = r.search['other_warnings']
             if pending:
                 r.advice.append(f'实施后另有 {len(pending)} 种错插需要复核：' + '、'.join(pending))
             spare = [h for h, m in r.keys if h.net and m.net]
             if spare:
                 r.advice.append(f'{names(spare)} 是冗余的 {"、".join(sorted({p.net for p in spare}))} 脚，剪之前请确认剩下的脚载流够用')
+            # 独立穷举（不设错位上限）显示：错得更远、只插进几根针时仍可能接触，见 README「模型边界」
+            r.advice.append(f'防呆只挡住错位不超过 {max_shift} 个针距的插法；错得更远、只插进几根针时仍可能接触，需要外壳或定位结构限位')
         else:
-            reason = (f'复算 {r.search["tested"]} 个候选，均未同时通过接线与风险验证。'
-                      if r.search['tested'] else '没有可调整且能影响高风险插法的脚对。')
+            reason = (f'比较 {r.search["candidates"]} 个候选，完整复算 {r.search["tested"]} 个，均未同时通过接线与风险验证。'
+                      if r.search['tested'] else f'比较 {r.search["candidates"]} 个候选，都挡不住原有的高风险插法。'
+                      if r.search['candidates'] else '没有可调整且能影响高风险插法的脚对。')
             r.advice = [reason, '可以考虑带防呆结构的接插件（如 XH、牛角座）。']
     return r
 

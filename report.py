@@ -1,10 +1,9 @@
 """把检查结果画成一个网页，由 misplug.py --html 调用。"""
 from html import escape
 
-from misplug import BURN, KEY, NOGND, TOL, UNSURE
+from misplug import BURN, KEY, LABEL, NOGND, TOL, UNSURE
 
 ICON = ['✓', '–', '?', '!', '✕', '✕']
-LABEL = ['未见异常', '接线不符', '信息不足', '有风险', '地未连通', '高风险']
 STYLE = '''
 :root{color-scheme:light dark;--page:light-dark(#f9f9f9,#0b0b0b);--card:light-dark(#fff,#191919);
 --ink:light-dark(#191919,#efefef);--mute:light-dark(#666,#9c9c9c);--line:light-dark(#e7e7e7,#303030);
@@ -196,7 +195,7 @@ def result(r, heading='h2'):
         body.append('<br>')
         body.append(f'<div class="grid">{"".join(card(r, *w) for w in shown)}</div>')
     if mild:
-        body.append(f'<details><summary>{len(mild)} 种候选未见异常或接线不符</summary><br><div class="grid">{"".join(card(r, *w) for w in mild)}</div></details>')
+        body.append(f'<details><summary>{len(mild)} 种候选未见异常或信号待核对</summary><br><div class="grid">{"".join(card(r, *w) for w in mild)}</div></details>')
     if r.pose:
         rows = ''.join('<tr>' + ''.join(f'<td>{escape(v)}</td>' for v in (
             f'{h.ref}.{h.num}', h.net or '悬空', f'{m.ref}.{m.num}', m.net or '悬空',

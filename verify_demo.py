@@ -245,6 +245,13 @@ def verify(out, log, summary, use_eda):
     require_text(row['id'], html, 'VCC（电压未知）')
     print('[通过] OLED 电压未设置 · 退出码 1 · 提示复核 VCC')
 
+    rpi = ('cases/rpi40.csv', '--face', 'front', '--expect', '1=1', '--expect', '2=2')
+    row, text, html = run('rpi40', rpi, 1)
+    pair = 'rpi40.39 GND ↔ rpi40.2 5V'
+    require_text(row['id'], text, '40/40 脚对上', f'转 180°：电源碰地：{pair}')
+    record_risks(row, text, html, 17, projected=0)
+    print(f'[通过] 40 针 GPIO（样例外）· 退出码 1 · 转 180° {pair} · 防呆模拟 17 → 0')
+
     row, text, _ = run('invalid-designator', (f'{BASE}@J999', f'{PCB}/mcu_v2_pcb.epcb2@J1'), 3, report=False)
     require_text(row['id'], text, '没有 J999')
     print('[通过] 输入错误 · 退出码 3 · 定位到不存在的位号 J999')
@@ -270,7 +277,7 @@ def write_index(out, summary):
         'mcu-v1': '主控 v1 · 镜像接线', 'mcu-v2': '主控 v2 · 防呆模拟',
         'a4988': 'A4988 · 枚举错插', 'a4988-180': 'A4988 · 锁定 180°',
         'oled-vcc': 'OLED · VCC 在前', 'oled-gnd': 'OLED · GND 在前',
-        'oled-voltage-unknown': 'OLED · 电压缺失', 'invalid-designator': '位号不存在',
+        'oled-voltage-unknown': 'OLED · 电压缺失', 'rpi40': '40 针 GPIO · 样例外', 'invalid-designator': '位号不存在',
         'missing-file': '文件不存在', 'missing-eda': '模拟缺少 EDA',
         'mcu-eda': '主控 v2 · 副本复查', 'a4988-eda': 'A4988 · 副本复查',
         'mcu-eda-wide': '主控 v2 · 扩至两个针距', 'a4988-eda-wide': 'A4988 · 扩至两个针距',

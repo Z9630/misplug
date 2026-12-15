@@ -149,7 +149,7 @@ def test_keying_replays_offsets_even_if_full_reverse_is_blocked():
     host, mod, _ = misplug.keyed_pose(pins, pins, best[0], keys)
     assert frozenset([(pins[0], pins[2]), (pins[2], pins[0])]) in brute_force(host, mod)
     keys, simulation, stats = keying(pins, pins, best, wrong)
-    assert len(keys) == 1 and simulation[1] == 1 and stats['tested'] == 5
+    assert len(keys) == 1 and simulation[1] == 1 and stats['candidates'] == 5 and stats['tested'] < 5
 
 
 def brute_force(host, mod, radius=1):
@@ -227,6 +227,10 @@ def test_demo_keys_block_each_original_burn_and_preserve_reference():
         assert misplug.burn_count(wide.wrong) == (2 if refs == 'J2' else 3)
         if refs == 'J2':
             assert any(lv == BURN and label == '向右错 1 位+向上错 1 位' for lv, label, *_ in wide.wrong)
+        # 不设错位上限：错得更远、只插进几根针的姿态防呆管不到。README「模型边界」引用这两个数
+        far = brute_force(fixed_host, fixed_mod, 99) - {wanted}
+        burns = sum(misplug.worst(judge(misplug.Pose(False, 1, 0, list(s)), options.get('roles', {}))) == BURN for s in far)
+        assert burns == (18 if refs == 'J2' else 43), burns
 
 
 def faults(mod):
