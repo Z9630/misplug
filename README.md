@@ -140,7 +140,7 @@ python verify_demo.py --eda --out demo-eda
 | 正插保留、示例高风险降至 0 | `mcu-eda.html`、`a4988-eda.html` | 默认一个针距内分别 14 → 0、10 → 0，正插保留 10、15 对脚，两项仍需复核。扩大范围的结果见下表 |
 | 原理图与 PCB 设计检查，副本写回不新增 PCB 违规 | `summary.json` 的 `board_drc`、`cases` 和两个工程副本 | 三块板原理图各 0 错误、0 警告，PCB 各 0 违规。修改前后逐项对比 PCB 违规，核对属性和 KEY 丝印，均通过 |
 | 缺文件、错位号、无 EDA 均安全退出 | `terminal.log`、`summary.json` 的 `source_sha256` | 三个异常均返回 3，未发布不完整副本，15 个原始输入文件校验一致 |
-| 中文说明、标准库工具、公开交付 | 本文、[主程序](misplug.py)、[报告](report.py)、[调用指南](SKILL.md) | 本地已验证。GitHub 开源和视频发布待完成 |
+| 中文说明、标准库工具、公开交付 | 本文、[主程序](misplug.py)、[报告](report.py)、[调用指南](SKILL.md) | 本地已验证，已在 GitHub 以 MIT 许可证开源。视频待发布 |
 
 注入测试只统计按原姿态插入时接通网络发生变化的样本。相对原板新增诊断计为检出。自动推定漏掉的两例是 OLED 镜像和 A4988 整排倒序。此时模块旋转 180° 后仍能找到与原板相似的接线，工具无法据此知道实际安装方向。第二组测试事先固定了这批图纸的正面和角度。两组使用相同的 550 个样本，结果只描述这组回归测试，不能外推到其他工程。
 
@@ -186,3 +186,7 @@ python misplug.py cases/misplug-demo/pcb/base_pcb.epcb2@J3,J4 cases/a4988.csv --
 ## 让 AI 调用
 
 [SKILL.md](SKILL.md) 说明如何确定接插件、补充装配条件、核对电气角色和生成报告。可以将整个项目目录放入支持 Skill 的工具，例如 `~/.claude/skills/misplug`。
+
+## 许可证
+
+[MIT](LICENSE)
