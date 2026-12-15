@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 from collections import Counter, defaultdict, namedtuple
 from functools import lru_cache
@@ -230,6 +231,45 @@ def match_pins(holes, pins, pitch, grid=None):
     return sorted(occupied.items(), key=lambda pair: pair[1])
 
 
+def grid_fits(holes, pins, pitch):
+    """两边都是同一正交网格时，按针孔对齐所需的平移量分组。每组即一次插接。
+
+    包含间距很远的两根针单独接触、转 90° 后只有局部重合等情况。
+    返回下标脚对。非网格输入返回 None，避免把有偏差的实物尺寸吸附到格点。
+    """
+    def grid(points):
+        result = []
+        for point in points:
+            offset = (point - points[0]) / pitch
+            cell = complex(round(offset.real), round(offset.imag))
+            if abs(offset - cell) > 1e-6:
+                return None
+            result.append(cell)
+        return result if len(set(result)) == len(result) else None
+
+    H = grid([z for z, _ in holes])
+    P = grid(pins)
+    if H is None or P is None:
+        return None
+    found = []
+    for flip in (False, True):
+        if flip:
+            P = [z.conjugate() for z in P]
+        mid = sum(P) / len(P)
+        for turn in (1, 1j, -1, -1j):
+            groups = defaultdict(list)
+            for i, point in enumerate(P):
+                rotated = turn * point
+                for j, hole in enumerate(H):
+                    groups[hole - rotated].append((j, i))
+            for offset, pairs in groups.items():
+                if len(pairs) < 2 or any(holes[j][1] for j, _ in pairs):
+                    continue
+                center = holes[0][0] + pitch * (turn * mid + offset)
+                found.append(Pose(flip, turn, center, pairs))
+    return found
+
+
 @lru_cache
 def fits(holes, pins, max_shift, *, include_faces=False):
     """poses 的几何部分，只看位置，pairs 是下标。holes：((坐标, 堵没堵), …)。"""
@@ -265,6 +305,11 @@ def fits(holes, pins, max_shift, *, include_faces=False):
                 if pairs and len(pairs) > 1:
                     matched = (flip if include_faces else None, frozenset(pairs))
                     found.setdefault(matched, Pose(flip, turn, turn * mid + shift, pairs))
+    # 近邻法漏掉只碰到两排末端、接触的针互不相邻的情况。
+    # 保留原有任意角度候选，再补入网格上遗漏的配对。仍使用相同的错位范围。
+    for p in grid_fits(holes, pins, pitch) or ():
+        matched = (p.flip if include_faces else None, frozenset(p.pairs))
+        found.setdefault(matched, p)
     if not found:
         return [], pitch
     full = max(len(p.pairs) for p in found.values())
@@ -369,12 +414,19 @@ def judge(pose, roles=None, required=()):
 
         def add(level, why, *clash):
             """举证：优先给出直接相碰的那几对脚，没有就给出分别碰到这两类的脚。"""
-            hit = [l for l in links if {k for k, _ in pair_roles(l)} >= set(clash)
-                   and len(set(pair_roles(l))) > 1]
-            if not hit:
-                hit = list(dict.fromkeys(next(l for l in links if c in {k for k, _ in pair_roles(l)}) for c in clash))
-                if len(clash) == 1:
-                    hit = links
+            if clash == ('PWR',) and len(known) > 1:
+                hit = [link for link in links
+                       if len({v for k, v in pair_roles(link) if k == 'PWR' and v is not None}) == 2]
+                if not hit:
+                    why = '经同一网络接通不同电压：'
+                    hit = [next(link for link in links if ('PWR', v) in pair_roles(link))
+                           for v in (min(known), max(known))]
+            elif clash == ('PWR',):
+                hit = [link for link in links if ('PWR', None) in pair_roles(link)]
+            else:
+                hit = [l for l in links if {k for k, _ in pair_roles(l)} >= set(clash)]
+                if not hit:
+                    hit = [next(l for l in links if c in {k for k, _ in pair_roles(l)}) for c in clash]
             out.append(Issue(level, why + '；'.join(
                 f'{h.ref}.{h.num} {h.net} ↔ {m.ref}.{m.num} {m.net}' for h, m in hit[:2]), hit))
         if kinds >= {'GND', 'PWR'}:
@@ -485,6 +537,35 @@ def burn_count(wrong):
     return sum(lv == BURN for lv, *_ in wrong)
 
 
+def audit_grid(host, mod, reference, roles, required, label):
+    """扩展检查保持参考脚对与防呆选择不变，按实际接通的脚对集合去重。"""
+    holes = [(h.at, h.keyed) for h in host]
+    pitch = min(abs(h.at - k.at) for h, k in combinations(host, 2))
+    candidates = grid_fits(holes, [m.at for m in mod], pitch) if pitch > TOL else None
+    if candidates is None:
+        raise InputError('--audit-grid 只支持两边均沿图纸坐标轴、落在相同针距网格上的排针，请去掉此参数做常规检查')
+    seen, rows = set(), []
+    for p in candidates:
+        pairs = [(host[j], mod[i]) for j, i in p.pairs]
+        mapping = pair_ids(pairs)
+        if mapping in seen:
+            continue
+        seen.add(mapping)
+        if mapping == reference:
+            continue
+        pose = p._replace(pairs=pairs)
+        issues = judge(pose, roles, required)
+        angle = round(math.degrees(cmath.phase(p.turn))) % 360
+        rows.append((worst(issues), angle, pose, issues[0].text if issues else ''))
+    if reference not in seen:
+        raise InputError('参考脚对不在正交网格中，请去掉 --audit-grid 做常规检查')
+    rows.sort(key=lambda row: (-row[0], row[1], row[2].flip, -len(row[2].pairs)))
+    risks = burn_count(rows)
+    cross = sum(lv == BURN and angle in (90, 270) for lv, angle, *_ in rows)
+    summary = f'{label} · 不限整格错位，{len(rows)} 种其他接法中有 {risks} 种高风险，含 90° / 270° 的 {cross} 种'
+    return SimpleNamespace(label=label, rows=rows, summary=summary, risks=risks, cross=cross)
+
+
 def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=()):
     """比较最多两对可牺牲脚。候选按重放下限排序，逐一重新枚举并核对预期连接和风险。"""
     expected, original_issues = best
@@ -570,7 +651,7 @@ def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=()):
     return chosen, simulation, search
 
 
-def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=None, cut=(),
+def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=None, cut=(), audit=False,
             reference=(), reference_face=None):
     """检查一遍。结论供命令行、网页报告和测试共用。"""
     if turn is not None and (not face or turn not in (0, 90, 180, 270)):
@@ -579,7 +660,7 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=
                         summary='', keys=[], advice=[], host=host, mod=mod, cut=list(cut), max_shift=max_shift,
                         explicit=bool(required or face), face=face, turn=turn, ambiguous=False,
                         model_keys=bool(cut or any(p.keyed for p in host)), simulated=None,
-                        search=None)
+                        search=None, audits=[])
     r.expected = tuple(f'{h[0]}.{h[1]}={m[0]}.{m[1]}' for h, m in required)
     roles = ROLES if roles is None else roles
     flip = None if face is None else face == 'back'
@@ -633,6 +714,8 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=
     angle = round(math.degrees(cmath.phase(r.pose.turn)), 1) % 360
     r.head += f'，相对输入坐标旋转 {angle:g}°' + ('（指定）' if turn is not None else '（推定）')
     if r.status == 'incompatible':
+        if audit:
+            r.notes.append('当前参考接线存在严重冲突，未进行网格扩展检查。')
         return r
 
     if all(p.num.isdigit() for p in host + mod):
@@ -662,12 +745,20 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=
             if spare:
                 r.advice.append(f'{names(spare)} 是冗余的 {"、".join(sorted({p.net for p in spare}))} 脚，剪之前请确认剩下的脚载流够用')
             # 独立穷举（不设错位上限）显示：错得更远、只插进几根针时仍可能接触，见 README「模型边界」
-            r.advice.append(f'防呆只挡住错位不超过 {max_shift} 个针距的插法；错得更远、只插进几根针时仍可能接触，需要外壳或定位结构限位')
+            r.advice.append(f'上述数字只统计最多错 {max_shift} 个针距的范围。横插或只插入少数几根针时仍可能接触，请核对机械限位。')
         else:
             reason = (f'比较 {r.search["candidates"]} 个候选，完整复算 {r.search["tested"]} 个，均未同时通过接线与风险验证。'
                       if r.search['tested'] else f'比较 {r.search["candidates"]} 个候选，都挡不住原有的高风险插法。'
                       if r.search['candidates'] else '没有可调整且能影响高风险插法的脚对。')
             r.advice = [reason, '可以考虑带防呆结构的接插件（如 XH、牛角座）。']
+    if audit:
+        label = '防呆副本' if r.model_keys else '当前接口'
+        r.audits.append(audit_grid(host, mod, pair_ids(r.pose.pairs), roles, anchors, label))
+        if r.keys:
+            fixed_host, fixed_mod, _ = keyed_pose(host, mod, r.pose, r.keys, max_shift)
+            r.audits.append(audit_grid(fixed_host, fixed_mod, r.simulated[0], roles, anchors, '按建议模拟'))
+        if any(lv > OK for lv, *_ in r.audits[0].rows):
+            r.code = 1
     return r
 
 
@@ -702,6 +793,21 @@ def lceda(*args):
         break
     detail = (process.stderr.strip() or process.stdout.strip())[:200]
     raise InputError(f'嘉立创EDA {command} 返回异常（退出码 {process.returncode}）：{detail or "无输出"}')
+
+
+def check_session(session, expected_pcbs):
+    """先确认临时会话真的载入了目标 PCB。此阶段只读，失败时不调用写入脚本。"""
+    start = time.monotonic()
+    try:
+        result = lceda('invoke', '--session', session, '--code-file', str(Path(__file__).with_name('ready.js')),
+                       '--timeout', '60000')
+    except InputError as error:
+        raise InputError(f'工程只读预检失败，尚未执行本工程的写入：{error}') from error
+    if not isinstance(result, dict) or not isinstance(result.get('pcbs'), list) or not expected_pcbs or not all(
+            uuid in result['pcbs'] for uuid in expected_pcbs):
+        raise InputError('工程只读预检未找到目标 PCB，尚未执行本工程的写入')
+    return {'elapsed_seconds': round(time.monotonic() - start, 2),
+            'project_ms': result.get('projectMs'), 'tree_ms': result.get('treeMs')}
 
 
 def verify_write_back(root, path, uuid, parts, result):
@@ -798,16 +904,20 @@ def write_back(out, marks, *, finalize=None):
             checks = []
             failure = None
             try:
+                targets = []
                 for path, parts in boards.items():
                     saved = copy / path.relative_to(root)
                     uuids = [u for kind, u in documents(saved.read_text(encoding='utf-8')) if kind == 'PCB']
                     if len(uuids) != 1:
                         raise InputError(f'{path} 需要恰好一个 PCB 文档才能写回')
-                    uuid = uuids[0]
+                    targets.append((saved, uuids[0], parts))
+                    destinations[path] = saved
+                timing = check_session(session, [uuid for _, uuid, _ in targets])
+                print(f'  工程只读预检通过，耗时 {timing["elapsed_seconds"]} 秒，开始写入副本。', flush=True)
+                for saved, uuid, parts in targets:
                     done = lceda('invoke', '--session', session, '--code-file', str(Path(__file__).with_name('fix.js')),
                                  '--args', json.dumps({'uuid': uuid, 'parts': parts, 'attr': KEY}), '--timeout', '180000')
                     checks.append((saved, uuid, parts, done))
-                    destinations[path] = saved
             except BaseException as error:
                 failure = error
                 raise
@@ -901,6 +1011,12 @@ def print_result(r):
             print(f'  [{LABEL[lv]}] {name}：{issues[0].text}')
     if r.advice:
         print('\n' + '\n  '.join(r.advice))
+    for audit in r.audits:
+        print('\n网格扩展检查 · ' + audit.summary)
+        example = next((row for row in audit.rows if row[0] == BURN and row[1] in (90, 270)), None)
+        if example:
+            _, angle, pose, reason = example
+            print(f'  例如模块{"背面" if pose.flip else "正面"}朝上转 {angle}°，接触 {len(pose.pairs)} 对脚，{reason}')
     print('\n识别结果，可用 --role 指定：')
     for side, label in (('host', '主板'), ('module', '模块')):
         nets = r.role_info[side]
@@ -948,6 +1064,11 @@ def fix_and_recheck(out, boards, before, criteria):
         if (after.code == 2 or not after.pose or pair_ids(after.pose.pairs) != expected
                 or burn_count(after.wrong) != limit or worst(after.issues) > previous_level):
             raise InputError('副本复查与预期的脚对或高风险姿态不一致，防呆方案未发布')
+        if before.audits:
+            def connections(group):
+                return {pair_ids(pose.pairs): level for level, _, pose, _ in group.rows}
+            if not after.audits or connections(before.audits[-1]) != connections(after.audits[0]):
+                raise InputError('副本网格扩展检查与防呆模拟的脚对或风险等级不一致，防呆方案未发布')
         completed = changes
 
     write_back(out, list(edits.items()), finalize=finalize)
@@ -966,6 +1087,7 @@ def main(argv=None):
     ap.add_argument('--turn', type=int, choices=(0, 90, 180, 270),
                     help='与 --face 同用，锁定参考装配角度。背面先反转 y，再相对输入坐标逆时针旋转')
     ap.add_argument('--max-shift', type=int, default=1, help='最多考虑错几个针距，默认 1')
+    ap.add_argument('--audit-grid', action='store_true', help='另查正交排针的所有整格平移和横插，保留常规范围选出的防呆方案')
     ap.add_argument('--html', type=Path, metavar='文件', help='生成检查报告，可包含写回前后两阶段')
     ap.add_argument('--fix', type=Path, metavar='目录', help='通过嘉立创EDA 将防呆方案写入工程副本并复查')
     args = ap.parse_args(argv)
@@ -984,7 +1106,7 @@ def main(argv=None):
     host = read(args.host)
     mod = read(args.module) if args.module else host
     criteria = dict(max_shift=args.max_shift, roles=parse_roles(args.role, host, mod),
-                    required=parse_expected(args.expect, host, mod), face=args.face, turn=args.turn)
+                    required=parse_expected(args.expect, host, mod), face=args.face, turn=args.turn, audit=args.audit_grid)
     result = check_boards(host, mod, criteria)
     print_result(result)
     after, changes = None, ()

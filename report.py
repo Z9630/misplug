@@ -37,6 +37,11 @@ text{font:12px system-ui,"Segoe UI","Microsoft YaHei",sans-serif;fill:var(--ink)
 .hot{fill:none;stroke:var(--c);stroke-width:2.5}.socket{fill:var(--socket)}
 .module{fill:none;stroke:var(--ink);stroke-width:1.2;stroke-linejoin:round}.corner{fill:var(--ink)}
 .key{stroke:var(--bad);stroke-width:2.5;stroke-linecap:round}
+.audit{margin-top:14px;overflow-x:auto}
+.audit table{width:100%}.audit summary{margin-top:10px}
+.audit td:nth-child(-n+3){white-space:nowrap}
+.audit .scroll{max-height:380px;overflow:auto}
+.audit .scroll th{position:sticky;top:0;background:var(--card)}
 '''
 
 
@@ -150,9 +155,37 @@ def verdict(r):
         return UNSURE, '参考姿态的接线需要复核'
     if (count := risks(r)):
         return BURN, f'有 {count} 种候选姿态存在高风险'
+    if r.audits and r.audits[0].risks:
+        return BURN, '网格扩展检查发现高风险接触'
     if r.code:
         return UNSURE, '有候选姿态需要复核'
     return 0, '本次模型未发现需复核的风险'
+
+
+def grid_report(audits):
+    body = ['<section class="box audit lv3"><b>网格扩展检查 · 如果只插进几根针呢？</b>',
+            '<p class="mute">保持原来的防呆方案，检查正反两面、四个直角方向的所有整格平移。'
+            '至少接触两对脚，相同接线只计一次。下表包含常规范围内的接法，不能与上面的数字相加。'
+            '外壳与元件可能挡住部分接法，请用实物核实。</p>',
+            '<table><tr><th>范围</th><th>其他接法</th><th>高风险</th><th>其中转 90° / 270°</th></tr>']
+    for audit in audits:
+        body.append(f'<tr><td>{audit.label}</td><td>{len(audit.rows)}</td><td><b>{audit.risks}</b></td>'
+                    f'<td>{audit.cross}</td></tr>')
+    body.append('</table>')
+    for audit in audits:
+        if not audit.rows:
+            continue
+        body.append(f'<details><summary>{audit.label} · 查看 {len(audit.rows)} 种接法</summary>'
+                    '<p class="mute">角度按输入坐标计算。按指定面和角度摆好模块，再对齐表中一对脚即可定位。</p>'
+                    '<div class="scroll"><table><thead><tr><th>面和角度</th><th>接触</th><th>定位脚对</th>'
+                    '<th>最高等级与首条依据</th></tr></thead><tbody>')
+        for level, angle, pose, reason in audit.rows:
+            h, m = pose.pairs[0]
+            anchor = f'{h.ref}.{h.num} ↔ {m.ref}.{m.num}'
+            body.append(f'<tr><td>{"背面" if pose.flip else "正面"} {angle}°</td><td>{len(pose.pairs)} 对</td>'
+                        f'<td>{escape(anchor)}</td><td>{LABEL[level]}　{escape(reason)}</td></tr>')
+        body.append('</tbody></table></div></details>')
+    return ''.join(body) + '</section>'
 
 
 def result(r, heading='h2'):
@@ -172,6 +205,8 @@ def result(r, heading='h2'):
             + ''.join(f'<p>{escape(n)}</p>' for n in r.notes)
             + ''.join(f'<p class="{"mute" if i else "advice"}">{escape(a)}</p>' for i, a in enumerate(r.advice))
             + key_model + '</div>']
+    if r.audits:
+        body.append(grid_report(r.audits))
     if r.pose:
         swatch = lambda k, text: (f'<span><svg width="14" height="14" viewBox="-7 -7 14 14"><circle r="5" stroke-width="2.5" class="hole {k}"/>'
                                   f'<circle r="2.5" class="pin {k}"/></svg>{text}</span>')
@@ -234,7 +269,9 @@ def fix_summary(before, after, changes):
         descriptions.append('引脚表副本移除计划剪除的引脚。')
     descriptions.append('复查按所标记的变化模拟。实际装配时需实施并检查剪针和堵孔。')
     return ('<h2>防呆写回与复查</h2><div class="box">'
-            f'<p>高风险候选姿态 <strong>{risks(before)} → {risks(after)}</strong> 种</p>'
+            f'<p>最多错 {before.max_shift} 个针距时，高风险候选姿态 <strong>{risks(before)} → {risks(after)}</strong> 种</p>'
+            + (f'<p>扩大到所有整格错位及横插后，副本仍有 {after.audits[0].risks} 种高风险接法。</p>'
+               if after.audits and after.audits[0].risks else '') +
             '<table><tr><th scope="col">副本文件</th><th scope="col">防呆脚</th><th scope="col">PCB DRC 检查项计数</th></tr>'
             + ''.join(rows) + '</table>'
             f'<p class="mute">{"".join(descriptions)}</p></div>')

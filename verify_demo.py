@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from html import escape
 
@@ -43,18 +44,28 @@ def source_hashes():
     return {p.relative_to(HERE).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(files)}
 
 
-def check_boards(log):
+def check_boards(log, timing):
     with tempfile.TemporaryDirectory(prefix='misplug-drc-') as stage:
         copy = shutil.copytree(PROJECT, Path(stage) / PROJECT.name)
-        opened = misplug.lceda('open', '--path', (copy / 'misplug-demo.eprj3').as_posix(), '--headless', 'true')
+        project = copy / 'misplug-demo.eprj3'
+        pcbs = json.loads(project.read_text(encoding='utf-8'))['profile']['pcbs']
+        start = time.monotonic()
+        opened = misplug.lceda('open', '--path', project.as_posix(), '--headless', 'true')
+        timing['open_seconds'] = round(time.monotonic() - start, 2)
         require(isinstance(opened, dict) and opened.get('sessionId'), '未取得 DRC 会话编号')
         session = str(opened['sessionId'])
         try:
-            rows = misplug.lceda('invoke', '--session', session, '--code-file', str(HERE / 'verify_drc.js'),
-                                 '--timeout', '180000')
+            timing['preflight'] = misplug.check_session(session, list(pcbs))
+            start = time.monotonic()
+            try:
+                rows = misplug.lceda('invoke', '--session', session, '--code-file', str(HERE / 'verify_drc.js'),
+                                     '--timeout', '180000')
+            finally:
+                timing['drc_seconds'] = round(time.monotonic() - start, 2)
             print('DRC', json.dumps(rows, ensure_ascii=False), file=log, flush=True)
             return rows
         finally:
+            print('EDA 分段计时', timing, file=log, flush=True)
             try:
                 misplug.lceda('session', 'close', '--session', session, '--destroy', 'true')
             except misplug.InputError:
@@ -66,7 +77,9 @@ def verify_drc(log, summary):
     print('正在检查三块示例板的原理图及 PCB…', flush=True)
     for attempt in range(2):
         try:
-            rows = check_boards(log)
+            timing = {}
+            summary.setdefault('eda_timings', []).append(timing)
+            rows = check_boards(log, timing)
             break
         except misplug.InputError as error:
             if attempt or 'REQUEST_TIMEOUT' not in str(error):
@@ -143,6 +156,17 @@ def record_risks(row, output, report, count, *, projected=None):
         row['projected_high_risk_candidates'] = projected
 
 
+def check_grid(row, output, report, *, driver=False, copy=False):
+    """分别核对常规方案的模拟结果和实际读回的副本，避免将两个检查范围混用。"""
+    label = '防呆副本' if copy else '按建议模拟'
+    others, risks, cross = (265, 102, 59) if driver else (119, 37, 19)
+    expected = f'{label} · 不限整格错位，{others} 种其他接法中有 {risks} 种高风险，含 90° / 270° 的 {cross} 种'
+    require_text(row['id'], output, expected)
+    require_text(row['id'], report, '网格扩展检查', f'{label} · 查看 {others} 种接法',
+                 'J4.1 12V ↔ a4988.R8 GND' if driver else 'J2.9 STEP ↔ J1.2 12V')
+    row['grid_after_keying'] = dict(other_connections=others, high_risk=risks, crosswise_high_risk=cross)
+
+
 def csv_rows(path):
     with path.open(encoding='utf-8-sig', newline='') as source:
         return {row['num']: row for row in csv.DictReader(source)}
@@ -158,6 +182,8 @@ def verify_eda(run, out, name, args, expected, expected_risks, paired, *, csv_mo
     require(not any(line.strip().startswith('[高风险] ') for line in after.splitlines()),
             f'{name} 复查仍存在高风险')
     require_text(name, after, f'{paired}/{paired} 脚对上')
+    require_text(name, before, '工程只读预检通过')
+    check_grid(row, after, report, driver=csv_module, copy=True)
     if not csv_module:
         require_text(name, after, '可能的插错方式：3 种', '焊反面+向下错 1 位', '焊反面+转 180°+向右错 1 位')
         require(after.count('两块板的地没有接到一起') == 2, 'MCU 复查必须保留两种地线未连通的错插警告')
@@ -205,22 +231,26 @@ def verify(out, log, summary, use_eda):
 
     mcu_v1 = (f'{BASE}@J2', f'{PCB}/mcu_v1_pcb.epcb2@J1', *MCU)
     mcu_v2 = (f'{BASE}@J2', f'{PCB}/mcu_v2_pcb.epcb2@J1', *MCU)
+    mcu_audit = (*mcu_v2, '--audit-grid')
+    driver_audit = (*DRIVER, '--audit-grid')
     row, text, html = run('mcu-v1', mcu_v1, 2)
     pair = 'J2.1 12V ↔ J1.2 GND'
     require_text(row['id'], text, pair, '镜像')
     require_text(row['id'], html, pair)
     print(f'[通过] MCU v1 · 退出码 2 · 镜像风险 · {pair}')
 
-    row, text, html = run('mcu-v2', mcu_v2, 1)
+    row, text, html = run('mcu-v2', mcu_audit, 1)
     require_text(row['id'], text, '预期插法', '12/12 脚对上')
     record_risks(row, text, html, 14, projected=0)
+    check_grid(row, text, html)
     print('[通过] MCU v2 · 退出码 1 · 12 对脚 · 防呆模拟 14 → 0')
 
-    row, text, html = run('a4988', DRIVER, 1)
+    row, text, html = run('a4988', driver_audit, 1)
     pair = 'J4.1 12V ↔ a4988.L8 DIR'
     require_text(row['id'], text, f'转 180°：12V 灌进信号脚：{pair}')
     require_text(row['id'], html, pair)
     record_risks(row, text, html, 10, projected=0)
+    check_grid(row, text, html, driver=True)
     print(f'[通过] A4988 · 退出码 1 · 反插 {pair} · 防呆模拟 10 → 0')
 
     row, text, html = run('a4988-180', (*DRIVER, '--face', 'front', '--turn', '180'), 2)
@@ -266,10 +296,11 @@ def verify(out, log, summary, use_eda):
     print('[通过] 模拟 EDA 不可用 · 未发布副本')
 
     if use_eda:
-        summary['eda_bridge_version'] = misplug.lceda('doctor').get('bridgeVersion')
+        summary['eda_already_connected'] = misplug.lceda('doctor').get('connected')
         verify_drc(log, summary)
-        verify_eda(run, out, 'mcu-eda', mcu_v2, 1, 14, 10)
-        verify_eda(run, out, 'a4988-eda', DRIVER, 1, 10, 15, csv_module=True)
+        summary['eda_bridge_version'] = misplug.lceda('doctor').get('bridgeVersion')
+        verify_eda(run, out, 'mcu-eda', mcu_audit, 1, 14, 10)
+        verify_eda(run, out, 'a4988-eda', driver_audit, 1, 10, 15, csv_module=True)
 
 
 def write_index(out, summary):
@@ -299,6 +330,19 @@ def write_index(out, summary):
         size = len(summary['source_sha256']['before'])
         body.append(f'<p class="mute">{size} 个输入文件校验一致。验收通过表示诊断符合预期。'
                     '高风险计数仅限当前模型，实际装配还需验证。</p>')
+    if passed:
+        audited = [row for row in summary['cases'] if 'grid_after_keying' in row][-2:]
+        body.append('<h2>同一套防呆，错得更远会怎样？</h2>'
+                    '<p>在默认范围内，高风险接法降到了零。如果模块能横过来，或只插进几根针，仍可能发生冲突。</p>'
+                    '<div class="grid" style="margin-bottom:10px">')
+        for row in audited:
+            data = row['grid_after_keying']
+            title = '主控 v2' if row['id'].startswith('mcu') else 'A4988'
+            body.append(f'<div class="box lv3"><a href="{row["report"]}">{title} · 查看接触脚对</a>'
+                        f'<p>不限整格错位时有 <strong>{data["high_risk"]}</strong> 种高风险接法，'
+                        f'其中 <strong>{data["crosswise_high_risk"]}</strong> 种来自横插。</p></div>')
+        body.append('</div><p class="mute">默认最多错一个针距。扩展检查包括横插，不计外壳、板框和元件碰撞。'
+                    '数字是模型中的不同接法数量，不能当作事故概率。</p>')
     body.append('<h2>案例与证据</h2><div style="overflow:auto"><table><thead><tr><th>查看报告</th>'
                 '<th>退出码 / 预期</th><th>高风险姿态</th><th>工程副本</th></tr></thead><tbody>')
     for row in summary['cases']:
@@ -318,7 +362,7 @@ def write_index(out, summary):
     body.append('</tbody></table></div><p class="mute">1 表示需复核，2 表示参考接线冲突或无法插合，'
                 '3 表示输入或运行错误。破折号表示该项未统计。</p>')
     if passed:
-        body.append('<h2>复核重点</h2><p>主控 v2 模拟防呆后仍有两种错插地线不通。'
+        body.append('<h2>复核重点</h2><p>主控 v2 模拟防呆后，默认范围内仍有两种错插地线不通。'
                     'A4988 的信号名差异需要对照原理图。两项写回复查的预期退出码均为 1。</p>')
         if summary['mode'] == 'eda':
             body.append('<p class="box lv3">高风险降至 0 适用于默认一个针距。保持同一份防呆方案，'

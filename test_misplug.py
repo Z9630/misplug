@@ -158,13 +158,13 @@ def brute_force(host, mod, radius=1):
         x0, y0 = min(p.at.real for p in pins), min(p.at.imag for p in pins)
         return [(round((p.at.real - x0) / 2.54), round((p.at.imag - y0) / 2.54), p) for p in pins]
     holes = {(x, y): p for x, y, p in grid(host)}
-    found, size = {}, range(-40, 41)
+    found = {}
     for mirror in (1, -1):
         for a, b, c, d in ((1, 0, 0, 1), (0, -1, 1, 0), (-1, 0, 0, -1), (0, 1, -1, 0)):
             turned = [(a * x + b * y * mirror, c * x + d * y * mirror, p) for x, y, p in grid(mod)]
             hits = {}
-            for dx in size:
-                for dy in size:
+            for dx in range(-max(x for x, _, _ in turned), 1 + max(x for x, _ in holes) - min(x for x, _, _ in turned)):
+                for dy in range(-max(y for _, y, _ in turned), 1 + max(y for _, y in holes) - min(y for _, y, _ in turned)):
                     pairs = [(holes[x + dx, y + dy], p) for x, y, p in turned if (x + dx, y + dy) in holes]
                     if len(pairs) > 1:
                         hits[dx, dy] = frozenset(pairs)
@@ -178,10 +178,13 @@ def brute_force(host, mod, radius=1):
     deepest = max(sizes)
     def seat(pairs):
         return len(pairs) == full or (len(pairs) == deepest and clear(pairs))
-    offsets = [(x, y) for x in range(-radius, radius + 1) for y in range(-radius, radius + 1)
-               if x*x + y*y <= radius*radius]
-    return {v for hits in found.values() for (dx, dy), v in hits.items()
-            if clear(v) and any(seat(hits.get((dx + i, dy + j), ())) for i, j in offsets)}
+    result = set()
+    for hits in found.values():
+        seats = [point for point, pairs in hits.items() if seat(pairs)]
+        for (x, y), pairs in hits.items():
+            if clear(pairs) and (radius is None or any((x-a)**2 + (y-b)**2 <= radius**2 for a, b in seats)):
+                result.add(pairs)
+    return result
 
 
 def test_no_pose_is_missed():
@@ -229,8 +232,68 @@ def test_demo_keys_block_each_original_burn_and_preserve_reference():
             assert any(lv == BURN and label == '向右错 1 位+向上错 1 位' for lv, label, *_ in wide.wrong)
         # 不设错位上限：错得更远、只插进几根针的姿态防呆管不到。README「模型边界」引用这两个数
         far = brute_force(fixed_host, fixed_mod, 99) - {wanted}
+        assert {frozenset(p.pairs) for p in poses(fixed_host, fixed_mod, 99)[0]} == far | {wanted}
         burns = sum(misplug.worst(judge(misplug.Pose(False, 1, 0, list(s)), options.get('roles', {}))) == BURN for s in far)
         assert burns == (18 if refs == 'J2' else 43), burns
+
+
+def test_grid_audit_matches_exhaustive_offsets_and_crosswise_contacts():
+    for refs, source, original, remaining, cross in (
+            ('J2', f'{MCU2}@J1', 135, 37, 19), ('J3,J4', f'{CASES}/a4988.csv', 183, 102, 59)):
+        host, mod = read(f'{BASE}@{refs}'), read(source)
+        roles = {} if refs == 'J2' else {'VMOT': ('PWR', 12), 'VDD': ('PWR', 3.3)}
+        r = examine(host, mod, roles=roles, audit=True)
+        assert [group.risks for group in r.audits] == [original, remaining]
+        assert r.audits[-1].cross == cross
+        for group, keys in zip(r.audits, ([], r.keys)):
+            holes = [p._replace(keyed=p in dict(keys)) for p in host]
+            needles = [p for p in mod if p not in dict(keys).values()]
+            reference = frozenset(r.pose.pairs) - set(keys)
+            observed = {frozenset(p.pairs) for _, _, p, _ in group.rows}
+            assert len(observed) == len(group.rows)
+            assert observed == brute_force(holes, needles, None) - {reference}
+        if refs == 'J3,J4':
+            assert any(len(p.pairs) == 2 and 'J4.1 12V ↔ a4988.R8 GND' in reason
+                       for _, _, p, reason in r.audits[-1].rows)
+        else:
+            assert any(len(p.pairs) == 3 and 'J2.9 STEP ↔ J1.2 12V' in reason and angle == 0 and not p.flip
+                       for _, angle, p, reason in r.audits[-1].rows)
+
+
+def test_grid_audit_rejects_irregular_geometry_and_keeps_warnings():
+    row = header('GND', '5V', 'GND')
+    assert examine(row, row, 0, face='front', turn=0).code == 0
+    extended = examine(row, row, 0, face='front', turn=0, audit=True)
+    assert extended.code == 1 and extended.audits[0].risks == 4
+    odd = row[:2] + [row[2]._replace(at=5.1)]
+    assert examine(odd, odd).pose
+    try:
+        examine(odd, odd, audit=True)
+    except misplug.InputError as error:
+        assert '--audit-grid' in str(error)
+    else:
+        raise AssertionError('不能把偏离网格的针强行对齐')
+
+
+def test_rpi40_power_evidence_and_indirect_voltage_conflict():
+    pins = read(f'{CASES}/rpi40.csv')
+    anchors = misplug.parse_expected(['1=1', '2=2'], pins, pins)
+    result = examine(pins, pins, required=anchors, face='front')
+    assert {frozenset(p.pairs) for p in poses(pins, pins)[0]} == brute_force(pins, pins)
+    assert len(result.wrong) == 19 and misplug.burn_count(result.wrong) == 17
+    assert {h.num for h, _ in result.keys} == {'14', '39'} and result.simulated[1] == 0
+    expected = {'转 180°': ('39', '2'), '向右错 1 位': ('6', '4'), '向左错 1 位': ('4', '6'),
+                '向上错 1 位': ('2', '1'), '向下错 1 位': ('1', '2'), '焊反面': ('2', '1')}
+    for level, name, _, issues in result.wrong:
+        if name in expected:
+            assert level == BURN and expected.pop(name) in {(h.num, m.num) for h, m in issues[0].pairs}
+        for issue in issues:
+            if issue.text.startswith('不同电压相连'):
+                assert all({h.net, m.net} == {'3V3', '5V'} for h, m in issue.pairs)
+    assert not expected
+    pairs = list(zip(header('SDA', '5V', '3V3'), header('X', 'X', 'X')))
+    issue = judge(misplug.Pose(False, 1, 0, pairs))[0]
+    assert issue.level == BURN and '经同一网络' in issue.text and {h.net for h, _ in issue.pairs} == {'5V', '3V3'}
 
 
 def faults(mod):
@@ -435,6 +498,7 @@ def test_write_back_transaction():
         marks = [(p, {'J1': ['1']}) for p in boards]
         opened = None
         closed = []
+        writes = []
 
         def fake_lceda(*command):
             nonlocal opened
@@ -445,6 +509,11 @@ def test_write_back_transaction():
                 closed.append(command[3])
             if command[0] != 'invoke':
                 return None
+            if Path(command[command.index('--code-file') + 1]).name == 'ready.js':
+                if scenario == 'notready':
+                    raise misplug.InputError('REQUEST_TIMEOUT')
+                return {'pcbs': [] if scenario == 'wrongboard' else ['board']}
+            writes.append(scenario)
             if scenario == 'invoke':
                 raise misplug.InputError('写入中途失败')
             properties = {'attrs': {misplug.KEY: '1'}}
@@ -463,7 +532,8 @@ def test_write_back_transaction():
             if scenario == 'finalize':
                 raise misplug.InputError('复查失败')
 
-        for scenario, message in (('invoke', '写入中途失败'), ('drc', 'DRC 违规增加'),
+        for scenario, message in (('notready', '只读预检失败'), ('wrongboard', '预检未找到目标 PCB'),
+                                  ('invoke', '写入中途失败'), ('drc', 'DRC 违规增加'),
                                   ('disk', '丝印未落盘'), ('finalize', '复查失败'), ('success', '')):
             out = workspace / scenario
             with patch.object(misplug, 'lceda', fake_lceda), contextlib.redirect_stdout(io.StringIO()):
@@ -477,7 +547,8 @@ def test_write_back_transaction():
                     assert all(p.exists() for p in published.values())
             assert not list(workspace.glob('.misplug-*'))
             assert [p.read_bytes() for p in boards] == sources
-        assert closed == ['mock'] * 7
+        assert closed == ['mock'] * 9
+        assert writes == ['invoke', 'drc', 'disk', 'finalize', 'finalize', 'success', 'success']
 
 
 if __name__ == '__main__':
