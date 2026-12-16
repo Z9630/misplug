@@ -383,15 +383,15 @@ def normalized(net):
     return re.sub(r'[^A-Z0-9]', '', re.sub(r'^[-−－]', 'N', n))
 
 
-def same(a, b):
-    """比较规范化后的完整信号名，串口按 TX 对 RX。"""
+def same(a, b, aliases=()):
+    """比较规范化后的完整信号名，串口按 TX 对 RX。aliases：用户核对过、逐对写明的 (主板名, 模块名)。"""
     a, b = normalized(a), normalized(b)
     cross = {'TX': 'RX', 'RX': 'TX'}
     target = re.sub(r'(TX|RX)(?=D?\d*$)', lambda m: cross[m[0]], b)
-    return bool(a and a == target)
+    return bool(a and a == target) or (a, b) in aliases
 
 
-def judge(pose, roles=None, required=()):
+def judge(pose, roles=None, aliases=()):
     """返回 [Issue]，最严重的在前：把这个姿态下接通的网络并成组，看每组里混进了什么。"""
     parent = {}
 
@@ -452,7 +452,7 @@ def judge(pose, roles=None, required=()):
             add(UNSURE, '电压不明，请核对能否相连：', 'PWR')
         elif kinds == {'SIG'}:
             out += [Issue(MISWIRED, f'信号名对不上：{h.ref}.{h.num} {h.net} ↔ {m.ref}.{m.num} {m.net}', [(h, m)])
-                    for h, m in links if (pin_id(h), pin_id(m)) not in required and not same(h.net, m.net)]
+                    for h, m in links if not same(h.net, m.net, aliases)]
     # 一边的线跑到了悬空脚上：同名网络两边都有，却没接通。串口本来就要交叉，不算
     ours = {normalized(h.net): h.net for h, _ in pose.pairs if h.net}
     theirs = {normalized(m.net): m.net for _, m in pose.pairs if m.net}
@@ -487,13 +487,13 @@ def offset_label(gap, pitch):
     return '+'.join(parts)
 
 
-def analyse(host, mod, max_shift=1, *, roles=None, required=(), face=None, reference=(), turn=None):
+def analyse(host, mod, max_shift=1, *, roles=None, required=(), face=None, reference=(), turn=None, aliases=()):
     """返回 (参考插法, [(等级, 名称, 姿态, 问题)] 插错方式, 最多同时对上的脚数)。"""
     all_poses, pitch = poses(host, mod, max_shift, include_faces=face is not None)
     if not all_poses:
         return None, [], 0
     full = max(len(p.pairs) for p in all_poses)
-    judged = [(p, judge(p, roles, required)) for p in all_poses]
+    judged = [(p, judge(p, roles, aliases)) for p in all_poses]
     wanted = set(required) | set(reference)
     options = [item for item in judged if len(item[0].pairs) == full
                and (turn is None or abs(item[0].turn - 1j ** (turn // 90)) < 0.05)
@@ -545,7 +545,7 @@ def burn_count(wrong):
     return sum(lv == BURN for lv, *_ in wrong)
 
 
-def audit_grid(host, mod, reference, roles, required, label):
+def audit_grid(host, mod, reference, roles, aliases, label):
     """扩展检查保持参考脚对与防呆选择不变，按实际接通的脚对集合去重。"""
     holes = [(h.at, h.keyed) for h in host]
     pitch = min(abs(h.at - k.at) for h, k in combinations(host, 2))
@@ -562,7 +562,7 @@ def audit_grid(host, mod, reference, roles, required, label):
         if mapping == reference:
             continue
         pose = p._replace(pairs=pairs)
-        issues = judge(pose, roles, required)
+        issues = judge(pose, roles, aliases)
         angle = round(math.degrees(cmath.phase(p.turn))) % 360
         rows.append((worst(issues), angle, pose, issues[0].text if issues else ''))
     if reference not in seen:
@@ -574,7 +574,7 @@ def audit_grid(host, mod, reference, roles, required, label):
     return SimpleNamespace(label=label, rows=rows, summary=summary, risks=risks, cross=cross)
 
 
-def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=()):
+def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=(), aliases=()):
     """比较最多两对可牺牲脚。候选按重放下限排序，逐一重新枚举并核对预期连接和风险。"""
     expected, original_issues = best
     required = set(required)
@@ -605,7 +605,7 @@ def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=()):
             mapping = pair_ids(surviving)
             if mapping not in rejudged:
                 rejudged[mapping] = lv if len(surviving) == len(pose.pairs) else worst(
-                    judge(pose._replace(pairs=surviving), roles, required))
+                    judge(pose._replace(pairs=surviving), roles, aliases))
             out[mapping] = max(lv, out.get(mapping, (OK, OK))[0]), rejudged[mapping]
         return out
 
@@ -635,7 +635,7 @@ def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=()):
             continue
         pairing = pair_ids(fixed_pose.pairs)
         fixed_best, fixed_wrong, _ = analyse(fixed_host, fixed_mod, max_shift, roles=roles, required=required,
-                                             face=expected.flip, reference=pairing)
+                                             face=expected.flip, reference=pairing, aliases=aliases)
         if fixed_best is None or worst(fixed_best[1]) > worst(original_issues):
             search['fit_rejected'] += 1
             continue
@@ -660,7 +660,7 @@ def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=()):
 
 
 def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=None, cut=(), audit=False,
-            reference=(), reference_face=None):
+            reference=(), reference_face=None, aliases=()):
     """检查一遍。结论供命令行、网页报告和测试共用。"""
     if turn is not None and (not face or turn not in (0, 90, 180, 270)):
         raise InputError('--turn 需要同时指定 --face，角度可选 0、90、180、270')
@@ -676,7 +676,7 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=
         flip = reference_face
     anchors = set(required)
     constrained = anchors | set(reference)
-    criteria = dict(required=anchors, face=flip, reference=reference, turn=turn)
+    criteria = dict(required=anchors, face=flip, reference=reference, turn=turn, aliases=aliases)
     best, _, full = analyse(host, mod, max_shift, roles=roles, **criteria)
     if best:
         roles = infer(best[0].pairs, roles)
@@ -738,7 +738,7 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=
     r.summary = f'可能的插错方式：{len(wrong)} 种' + (f'，其中 {clear} 种未见异常' if clear else '')
     if burn_count(wrong) and not reference and not (r.ambiguous or partial or inferred_flip or level >= RISK):
         r.keys, r.simulated, r.search = keying(host, mod, (r.pose, r.issues), wrong, max_shift,
-                                              roles=roles, required=anchors)
+                                              roles=roles, required=anchors, aliases=aliases)
         if r.keys:
             holes, cuts = zip(*r.keys)
             names = lambda pins: '、'.join(f'{p.ref}.{p.num}' for p in pins)
@@ -761,10 +761,10 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=
             r.advice = [reason, '可以考虑带防呆结构的接插件（如 XH、牛角座）。']
     if audit:
         label = '防呆副本' if r.model_keys else '当前接口'
-        r.audits.append(audit_grid(host, mod, pair_ids(r.pose.pairs), roles, anchors, label))
+        r.audits.append(audit_grid(host, mod, pair_ids(r.pose.pairs), roles, aliases, label))
         if r.keys:
             fixed_host, fixed_mod, _ = keyed_pose(host, mod, r.pose, r.keys, max_shift)
-            r.audits.append(audit_grid(fixed_host, fixed_mod, r.simulated[0], roles, anchors, '按建议模拟'))
+            r.audits.append(audit_grid(fixed_host, fixed_mod, r.simulated[0], roles, aliases, '按建议模拟'))
         if any(lv > OK for lv, *_ in r.audits[0].rows):
             r.code = 1
     return r
@@ -1010,6 +1010,19 @@ def parse_expected(items, host, mod):
     return tuple(pairs)
 
 
+def parse_aliases(items, host, mod, roles):
+    """--alias 主板网络=模块网络：两边名字不同，但已核对是同一根信号。只认写明的完整名字，不做模糊匹配。"""
+    pairs = set()
+    for item in items:
+        h, eq, m = (s.strip() for s in item.partition('='))
+        if not eq or h not in {p.net for p in host if p.net} or m not in {p.net for p in mod if p.net}:
+            raise InputError(f'--alias {item} 需要主板和模块上各一个存在的网络名，示例：--alias SHT_SDA=GPIO6')
+        if role(h, 'host', roles)[0] != 'SIG' or role(m, 'module', roles)[0] != 'SIG':
+            raise InputError(f'--alias {item} 只用于信号名；电源、地请用 --role 指定')
+        pairs.add((normalized(h), normalized(m)))
+    return frozenset(pairs)
+
+
 def print_result(r):
     print('\n  '.join([r.head, *r.notes]))
     if r.summary:
@@ -1090,7 +1103,9 @@ def main(argv=None):
     ap.add_argument('--role', action='append', default=[], metavar='[SIDE:]网络=角色',
                     help='指定网络角色，如 VMOT=12V、host:VCC=5V、module:VEE=-5V，可重复')
     ap.add_argument('--expect', action='append', default=[], metavar='主板脚=模块脚',
-                    help='指定必须配对的引脚，如 J2.1=J1.2，可重复')
+                    help='指定必须配对的引脚，如 J2.1=J1.2，可重复；只定位置，两边的名字照常核对')
+    ap.add_argument('--alias', action='append', default=[], metavar='主板网络=模块网络',
+                    help='两边名字不同、但已核对是同一根信号，如 SHT_SDA=GPIO6，可重复；只用于信号名')
     ap.add_argument('--face', choices=('front', 'back'), help='指定模块正面或背面朝上')
     ap.add_argument('--turn', type=int, choices=(0, 90, 180, 270),
                     help='与 --face 同用，锁定参考装配角度。背面先反转 y，再相对输入坐标逆时针旋转')
@@ -1113,7 +1128,8 @@ def main(argv=None):
 
     host = read(args.host)
     mod = read(args.module) if args.module else host
-    criteria = dict(max_shift=args.max_shift, roles=parse_roles(args.role, host, mod),
+    roles = parse_roles(args.role, host, mod)
+    criteria = dict(max_shift=args.max_shift, roles=roles, aliases=parse_aliases(args.alias, host, mod, roles),
                     required=parse_expected(args.expect, host, mod), face=args.face, turn=args.turn, audit=args.audit_grid)
     result = check_boards(host, mod, criteria)
     print_result(result)

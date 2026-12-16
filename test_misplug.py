@@ -459,7 +459,36 @@ def test_signal_mismatch_and_ambiguous_pose_need_review():
     assert sum(i.level == MISWIRED for i in r.issues) == 3
     declared = misplug.parse_expected(['1=1', '2=2', '3=3'], left, right)
     r = examine(left, right, 0, required=declared, face='back')
+    assert r.pose.flip and r.status == 'unconfirmed' and sum(i.level == MISWIRED for i in r.issues) == 3, r
+    aliases = misplug.parse_aliases(['A=D', 'B=E', 'C=F'], left, right, {})
+    r = examine(left, right, 0, required=declared, face='back', aliases=aliases)
     assert r.pose.flip and r.status == 'confirmed' and r.code == 1, r  # 反向的其他候选仍有信号不符
+
+
+def test_expect_only_anchors_and_alias_is_explicit():
+    host, mod = header('GND', '3V3', 'SHT_SDA', 'SHT_SCL'), header('GND', '3V3', 'GPIO6', 'GPIO7')
+    anchors = misplug.parse_expected(['1=1', '2=2', '3=3', '4=4'], host, mod)
+    flagged = lambda r: sorted(h.num for i in r.issues if i.level == MISWIRED for h, _ in i.pairs)
+    assert flagged(examine(host, mod, 0, required=anchors, face='front')) == ['3', '4']   # 声明位置不等于名字对得上
+    aliases = misplug.parse_aliases(['SHT_SDA=GPIO6', 'SHT_SCL=GPIO7'], host, mod, {})
+    assert not examine(host, mod, 0, required=anchors, face='front', aliases=aliases).issues
+    swapped = header('GND', '3V3', 'SHT_SCL', 'SHT_SDA')                                 # 改版时 SDA、SCL 接反
+    assert flagged(examine(swapped, mod, 0, required=anchors, face='front', aliases=aliases)) == ['3', '4']
+    for bad in (['3V3=GPIO6'], ['SHT_SDA=NOPE']):                                        # 不能拿别名压电源告警
+        try:
+            misplug.parse_aliases(bad, host, mod, {})
+        except misplug.InputError:
+            continue
+        raise AssertionError(bad)
+    with tempfile.TemporaryDirectory() as d:
+        files = []
+        for name, pins in (('host', host), ('module', mod)):
+            files.append(Path(d, name + '.csv'))
+            files[-1].write_text('num,net,x,y\n' + ''.join(f'{p.num},{p.net},{p.at.real},0\n' for p in pins), 'utf-8')
+        args = (*map(str, files), '--face', 'front', *[x for i in range(1, 5) for x in ('--expect', f'{i}={i}')])
+        top = lambda text: text.partition('可能的插错方式')[0]
+        assert '信号名对不上' in top(run(*args)[1])
+        assert '信号名对不上' not in top(run(*args, '--alias', 'SHT_SDA=GPIO6', '--alias', 'SHT_SCL=GPIO7')[1])
 
 
 def test_scoped_roles_cannot_hide_a_voltage_conflict():
