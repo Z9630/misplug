@@ -385,10 +385,12 @@ def normalized(net):
 
 def same(a, b, aliases=()):
     """比较规范化后的完整信号名，串口按 TX 对 RX。aliases：用户核对过、逐对写明的 (主板名, 模块名)。"""
+    if (a, b) in aliases:   # 别名按原名比较：写明 SHT_SDA 不代表 SHTSDA 也核对过，虽然去掉符号后两者相同
+        return True
     a, b = normalized(a), normalized(b)
     cross = {'TX': 'RX', 'RX': 'TX'}
     target = re.sub(r'(TX|RX)(?=D?\d*$)', lambda m: cross[m[0]], b)
-    return bool(a and a == target) or (a, b) in aliases
+    return bool(a and a == target)
 
 
 def judge(pose, roles=None, aliases=()):
@@ -588,7 +590,8 @@ def audit_grid(host, mod, reference, roles, aliases, label):
 
 def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=(), aliases=(), redundant=False):
     """比较最多两对可牺牲脚。候选按重放下限排序，逐一重新枚举并核对预期连接和风险。
-    默认只用两边都没接线的脚；redundant 时也用只有一边接线、或重复的地、电源、信号脚（剪之前要确认载流）。"""
+    默认只用两边都没接线的脚；redundant 时也用重复的地、电源、信号脚（同一对网络不止一对，剪之前要确认载流）。
+    只有一边接线的脚始终不用：另一边可能正缺这根线，比如模块唯一的 12V 脚对着主板空孔。"""
     expected, original_issues = best
     required = set(required)
     live = Counter((h.net, m.net) for h, m in expected.pairs if h.net and m.net)
@@ -601,7 +604,7 @@ def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=(), alia
         return 4 if 'PWR' in kinds else 2 if kinds == {'GND'} else 3
 
     eligible = sorted((p for p in expected.pairs if (pin_id(p[0]), pin_id(p[1])) not in required
-                       and live[p[0].net, p[1].net] != 1 and (redundant or not (p[0].net or p[1].net))),
+                       and (not (p[0].net or p[1].net) or redundant and live[p[0].net, p[1].net] > 1)),
                       key=lambda p: (cost(p), pin_id(p[0]), pin_id(p[1])))
     touched = {p for lv, _, pose, _ in wrong if lv == BURN for pair in pose.pairs for p in pair}
     baseline = burn_count(wrong)
@@ -1045,7 +1048,7 @@ def parse_aliases(items, host, mod, roles):
             raise InputError(f'--alias {item} 需要主板和模块上各一个存在的网络名，示例：--alias SHT_SDA=GPIO6')
         if role(h, 'host', roles)[0] != 'SIG' or role(m, 'module', roles)[0] != 'SIG':
             raise InputError(f'--alias {item} 只用于信号名；电源、地请用 --role 指定')
-        pairs.add((normalized(h), normalized(m)))
+        pairs.add((h, m))
     return frozenset(pairs)
 
 
@@ -1133,7 +1136,7 @@ def main(argv=None):
     ap.add_argument('--alias', action='append', default=[], metavar='主板网络=模块网络',
                     help='两边名字不同、但已核对是同一根信号，如 SHT_SDA=GPIO6，可重复；只用于信号名')
     ap.add_argument('--key-redundant', action='store_true',
-                    help='防呆也可剪只有一边接线、或重复的地、电源、信号脚（剪之前确认载流）。默认只用两边都没接线的脚')
+                    help='防呆也可剪重复的地、电源、信号脚（剪之前确认载流）。默认只用两边都没接线的脚，只有一边接线的脚始终不用')
     ap.add_argument('--allow-float', action='append', default=[], metavar='模块网络',
                     help='模块的这路电源允许不接主板（另有供电或是输出脚），不再提示缺供电，可重复')
     ap.add_argument('--face', choices=('front', 'back'), help='指定模块正面或背面朝上')

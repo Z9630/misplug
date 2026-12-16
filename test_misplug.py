@@ -178,13 +178,13 @@ def test_keying_really_blocks_the_burning_poses():
 
 
 def test_keying_retains_required_pairs_and_a_recheckable_pose():
-    host, mod = header('', '', 'GND'), header('GND', '3V3', '3V3')
+    host, mod = header('', '', 'GND'), header('GND', '3V3', '')
     best, wrong, _ = analyse(host, mod)
     expected, _ = best
-    keys, simulation, _ = keying(host, mod, best, wrong, redundant=True)
+    keys, simulation, _ = keying(host, mod, best, wrong)
     assert len(keys) == 1
     assert simulation[1] == 1   # 仍有风险，不能把部分改善当成全部消除
-    assert keying(host, mod, best, wrong, required=misplug.pair_ids(expected.pairs), redundant=True)[0] == []
+    assert keying(host, mod, best, wrong, required=misplug.pair_ids(expected.pairs))[0] == []
 
     fixed_host, fixed_mod, verified = misplug.keyed_pose(host, mod, expected, keys)
     assert len(fixed_mod) == 2 and sum(p.keyed for p in fixed_host) == 1
@@ -211,9 +211,9 @@ def test_keying_defaults_to_pins_unwired_on_both_sides():
     best, wrong, _ = analyse(pins, pins)
     keys, _, stats = keying(pins, pins, best, wrong)
     assert [(h.num, m.num) for h, m in keys] == [('2', '2')] and stats['candidates'] == 1
-    host, mod = header('', '', 'GND'), header('GND', '3V3', '3V3')                     # 只有一边空的也不算
+    host, mod = header('', '', 'GND'), header('GND', '3V3', '3V3')                     # 只有一边空的始终不算
     best, wrong, _ = analyse(host, mod)
-    assert keying(host, mod, best, wrong)[0] == [] and len(keying(host, mod, best, wrong, redundant=True)[0]) == 1
+    assert keying(host, mod, best, wrong)[0] == [] == keying(host, mod, best, wrong, redundant=True)[0]
     mcu = (f'{BASE}@J2', f'{MCU2}@J1', '--face', 'front', '--expect', 'J2.1=J1.2', '--expect', 'J2.12=J1.11')
     text = run(*mcu)[1]
     assert '堵住主板 J2.7 的孔，剪掉模块 J1.8 的针，模型中高风险插法由 14 种降到 2 种' in text and '--key-redundant' in text
@@ -524,6 +524,9 @@ def test_expect_only_anchors_and_alias_is_explicit():
     assert not examine(host, mod, 0, required=anchors, face='front', aliases=aliases).issues
     swapped = header('GND', '3V3', 'SHT_SCL', 'SHT_SDA')                                 # 改版时 SDA、SCL 接反
     assert flagged(examine(swapped, mod, 0, required=anchors, face='front', aliases=aliases)) == ['3', '4']
+    collide = header('GND', 'SHT_SDA', 'SHTSDA', 'GND'), header('GND', 'GPIO6', 'GPIO_6', 'GND')  # 去掉符号后两组撞名
+    only = misplug.parse_aliases(['SHT_SDA=GPIO6'], *collide, {})
+    assert flagged(examine(*collide, 0, required=anchors, face='front', aliases=only)) == ['3']      # 只认写明的那组
     for bad in (['3V3=GPIO6'], ['SHT_SDA=NOPE']):                                        # 不能拿别名压电源告警
         try:
             misplug.parse_aliases(bad, host, mod, {})
