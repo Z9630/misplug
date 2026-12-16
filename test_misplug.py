@@ -112,6 +112,19 @@ def test_roles():
         assert misplug.role(net) == want, (net, misplug.role(net))
 
 
+def test_negative_voltages_keep_their_sign():
+    for net, want in {'-5V': -5, '−12V': -12, 'VCC_-12V': -12, '-3.3V': -3.3, 'LED-5V': 5, '+5V': 5}.items():
+        assert misplug.role(net) == ('PWR', want), (net, misplug.role(net))
+    def issues(a, b):
+        return judge(misplug.Pose(False, 1, 0, list(zip(header(*a), header(*b)))))
+    clash = issues(['GND', '+5V', 'GND'], ['GND', '-5V', 'GND'])      # 正负电源插反
+    assert clash[0].level == BURN and clash[0].text.startswith('不同电压相连'), clash
+    for rail in ('-12V', '-3.3V'):                                       # 负电压低于地，再小也会烧信号脚
+        [issue] = issues(['GND', rail], ['GND', 'SDA'])
+        assert issue.level == BURN and issue.text.startswith(f'{rail} 灌进信号脚'), issue
+    pins = header('GND', 'VEE')
+    assert misplug.parse_roles(['module:VEE=-5V'], pins, pins)[('module', 'VEE')] == ('PWR', -5)
+
 def test_keying_really_blocks_the_burning_poses():
     pins = header('GND', '3V3', 'SDA', '', '5V')
     best, wrong, _ = analyse(pins, pins)

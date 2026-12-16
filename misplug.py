@@ -342,7 +342,11 @@ def role(net, side=None, roles=None):
         return 'SIG', None
     m = re.search(r'(?<![\d.])(\d+)V(\d*)(?![A-Z0-9])|(\d+\.\d+)V', n)
     if m:
-        return 'PWR', float(m[3] or f'{m[1]}.{m[2] or 0}')
+        volts = float(m[3] or f'{m[1]}.{m[2] or 0}')
+        # 负号要留下：-5V 和 5V 是两路电源。紧跟在字母、数字后面的 - 只是分隔符，如 LED-5V
+        before = n[:m.start()]
+        negative = before.endswith(('−', '－')) or re.search(r'(^|[^A-Z0-9])-$', before)
+        return 'PWR', -volts if negative else volts
     if re.search(r'(^|_)VBUS', n):
         return 'PWR', 5.0
     if re.search(r'(^|_)(A?VCC|A?VDD|VIN|VBAT|BAT\+|VSYS|VOUT|VM)', n):
@@ -435,8 +439,9 @@ def judge(pose, roles=None, required=()):
         elif len(known) > 1:
             add(BURN, '不同电压相连：', 'PWR')
         elif kinds >= {'PWR', 'SIG'}:
-            if max(known, default=0) > IO_MAX:
-                add(BURN, f'{max(known):g}V 灌进信号脚：', 'PWR', 'SIG')
+            peak = max(known, key=abs, default=0)
+            if peak > IO_MAX or peak < 0:      # 负电压低于地，信号脚的保护二极管直接导通
+                add(BURN, f'{peak:g}V 灌进信号脚：', 'PWR', 'SIG')
             else:
                 add(RISK, '电源顶住信号脚：', 'PWR', 'SIG')
         elif kinds >= {'GND', 'SIG'}:
@@ -980,10 +985,10 @@ def parse_roles(items, host, mod):
         if not eq or not net or net not in valid:
             raise InputError(f'--role {item} 未指定可识别的网络，示例：--role module:VMOT=12V')
         val = val.upper()
-        match = re.fullmatch(r'(\d+(?:\.\d+)?)V', val)
-        voltage = float(match[1]) if match else None
+        match = re.fullmatch(r'([-−－]?)(\d+(?:\.\d+)?)V', val)
+        voltage = (-1 if match[1] else 1) * float(match[2]) if match else None
         if not (val in ('GND', 'SIG', 'PWR') or voltage is not None and math.isfinite(voltage)):
-            raise InputError(f'--role {item} 的角色应为 GND、SIG、PWR 或电压如 5V')
+            raise InputError(f'--role {item} 的角色应为 GND、SIG、PWR 或电压如 5V、-12V')
         key = (side, net) if scoped else net
         roles[key] = ('PWR', voltage) if match else (val, None)
     return roles
@@ -1081,7 +1086,7 @@ def main(argv=None):
     ap.add_argument('host', help='主板，如 底板.eprj3@J1,J2')
     ap.add_argument('module', nargs='?', help='插上去的板，省略时用主板接口作为假想模块')
     ap.add_argument('--role', action='append', default=[], metavar='[SIDE:]网络=角色',
-                    help='指定网络角色，如 VMOT=12V、host:VCC=5V、module:VCC=3.3V，可重复')
+                    help='指定网络角色，如 VMOT=12V、host:VCC=5V、module:VEE=-5V，可重复')
     ap.add_argument('--expect', action='append', default=[], metavar='主板脚=模块脚',
                     help='指定必须配对的引脚，如 J2.1=J1.2，可重复')
     ap.add_argument('--face', choices=('front', 'back'), help='指定模块正面或背面朝上')
