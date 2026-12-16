@@ -467,6 +467,18 @@ def judge(pose, roles=None, aliases=()):
     return sorted(out, key=lambda i: (i.level, i.text), reverse=True)
 
 
+def unpowered(pairs, roles, allowed=()):
+    """按图纸插时，模块的某路电源一根也没接到主板：模块可能没供电。
+    只查参考插法；错插不单独报缺供电，那里只看实际接触会不会烧。"""
+    nets = defaultdict(list)
+    for h, m in pairs:
+        if m.net and m.net not in allowed and role(m.net, 'module', roles)[0] == 'PWR':
+            nets[m.net].append((h, m))
+    return [Issue(UNSURE, f'模块的 {net} 没接到主板，可能没供电（确认可以不接就加 --allow-float {net}）：'
+                  + '；'.join(f'{h.ref}.{h.num} 空孔 ↔ {m.ref}.{m.num} {m.net}' for h, m in links[:2]), links)
+            for net, links in nets.items() if not any(h.net for h, _ in links)]
+
+
 def worst(issues):
     return issues[0].level if issues else OK
 
@@ -661,7 +673,7 @@ def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=(), alia
 
 
 def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=None, cut=(), audit=False,
-            reference=(), reference_face=None, aliases=(), key_redundant=False):
+            reference=(), reference_face=None, aliases=(), key_redundant=False, allow_float=()):
     """检查一遍。结论供命令行、网页报告和测试共用。"""
     if turn is not None and (not face or turn not in (0, 90, 180, 270)):
         raise InputError('--turn 需要同时指定 --face，角度可选 0、90、180、270')
@@ -715,6 +727,10 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=
         r.notes.append(f'接口有 {host_size} 个可用孔和 {mod_size} 根针，请核对未配对的引脚。')
     if inferred_flip:
         r.notes.append('参考姿态是背面朝上，请确认装配方向或检查脚位镜像。')
+    missing = [] if level >= NOGND else unpowered(r.pose.pairs, roles, allow_float)
+    judged = r.issues                   # 防呆搜索只比较实际接触的判断，缺供电提示另算
+    r.issues = sorted(judged + missing, key=lambda i: (i.level, i.text), reverse=True)
+    r.notes += [f'[请确认] {i.text}' for i in missing]
     r.status = ('incompatible' if min([level, *alternatives]) >= NOGND else
                 'unconfirmed' if r.issues or r.ambiguous or partial or inferred_flip else 'confirmed')
     r.pose_label = ('候选姿态' if r.ambiguous else '预期插法' if r.explicit or reference else '推定插法')
@@ -738,11 +754,14 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=
     clear = sum(lv == OK for lv, *_ in wrong)
     r.summary = f'可能的插错方式：{len(wrong)} 种' + (f'，其中 {clear} 种未见异常' if clear else '')
     if burn_count(wrong) and not reference and not (r.ambiguous or partial or inferred_flip or level >= RISK):
-        r.keys, r.simulated, r.search = keying(host, mod, (r.pose, r.issues), wrong, max_shift,
+        r.keys, r.simulated, r.search = keying(host, mod, (r.pose, judged), wrong, max_shift,
                                               roles=roles, required=anchors, aliases=aliases, redundant=key_redundant)
         tip = ('可以在设计里预留一个两边都不接的针位，或换带防呆结构的插座（如 XH、牛角座）；'
                '确认载流够用时，可加 --key-redundant 允许用重复的地、电源或信号脚。')
         if r.keys:
+            # 写回后复查的正插也会带上缺供电提示，模拟的等级要按同一口径算，否则副本复查会误判不一致
+            left = [p for p in r.pose.pairs if p not in r.keys]
+            r.simulated = (*r.simulated[:2], max(r.simulated[2], worst(unpowered(left, roles, allow_float))))
             holes, cuts = zip(*r.keys)
             names = lambda pins: '、'.join(f'{p.ref}.{p.num}' for p in pins)
             r.advice = [f'建议：堵住主板 {names(holes)} 的孔，剪掉模块 {names(cuts)} 的针，'
@@ -1115,6 +1134,8 @@ def main(argv=None):
                     help='两边名字不同、但已核对是同一根信号，如 SHT_SDA=GPIO6，可重复；只用于信号名')
     ap.add_argument('--key-redundant', action='store_true',
                     help='防呆也可剪只有一边接线、或重复的地、电源、信号脚（剪之前确认载流）。默认只用两边都没接线的脚')
+    ap.add_argument('--allow-float', action='append', default=[], metavar='模块网络',
+                    help='模块的这路电源允许不接主板（另有供电或是输出脚），不再提示缺供电，可重复')
     ap.add_argument('--face', choices=('front', 'back'), help='指定模块正面或背面朝上')
     ap.add_argument('--turn', type=int, choices=(0, 90, 180, 270),
                     help='与 --face 同用，锁定参考装配角度。背面先反转 y，再相对输入坐标逆时针旋转')
@@ -1138,9 +1159,12 @@ def main(argv=None):
     host = read(args.host)
     mod = read(args.module) if args.module else host
     roles = parse_roles(args.role, host, mod)
+    unknown = set(args.allow_float) - {p.net for p in mod if p.net}
+    if unknown:
+        raise InputError(f'--allow-float 需要模块上存在的网络名，没有 {"、".join(sorted(unknown))}')
     criteria = dict(max_shift=args.max_shift, roles=roles, aliases=parse_aliases(args.alias, host, mod, roles),
                     required=parse_expected(args.expect, host, mod), face=args.face, turn=args.turn, audit=args.audit_grid,
-                    key_redundant=args.key_redundant)
+                    key_redundant=args.key_redundant, allow_float=frozenset(args.allow_float))
     result = check_boards(host, mod, criteria)
     print_result(result)
     after, changes = None, ()

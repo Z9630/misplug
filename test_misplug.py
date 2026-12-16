@@ -135,6 +135,36 @@ def test_differential_pairs_keep_polarity():
     assert [i.level for i in swapped] == [MISWIRED, MISWIRED], swapped           # 两根线都要报出来
     assert {h.num for i in swapped for h, _ in i.pairs} == {'2', '3'}
 
+def test_missing_supply_only_checked_for_the_reference_pose():
+    host, mod = header('GND', '', 'GND'), header('GND', '5V', 'GND')                # 底板根本没给模块供电
+    r = examine(host, mod, 0, face='front', turn=0)
+    assert r.code == 1 and any('模块的 5V 没接到主板' in note for note in r.notes), r.notes
+    assert examine(host, mod, 0, face='front', turn=0, allow_float={'5V'}).code == 0
+    assert not examine(header('GND', '', '5V', 'GND'), header('GND', '5V', '5V', 'GND'), 0, face='front', turn=0).notes
+    r = examine(host, mod)                                                          # 错插只看实际接触，不单独报缺供电
+    assert r.wrong and all('没接到主板' not in i.text for *_, issues in r.wrong for i in issues)
+    # 缺供电又有防呆方案时，写回后复查（按参考脚对重查副本）的等级不能高于模拟，否则 --fix 会误判不一致
+    board, plug = header('GND', '', '', '3V3', 'SDA'), header('GND', '5V', '', '3V3', 'SDA')
+    r = examine(board, plug, face='front')
+    assert r.keys and any('没接到主板' in note for note in r.notes), r.advice
+    holes, cuts = zip(*r.keys)
+    after = examine([p._replace(keyed=p in holes) for p in board], [p for p in plug if p not in cuts],
+                    reference=r.simulated[0], reference_face=r.pose.flip, face='front')
+    assert misplug.worst(after.issues) <= r.simulated[2] and misplug.burn_count(after.wrong) == r.simulated[1]
+    with tempfile.TemporaryDirectory() as d:
+        files = []
+        for name, pins in (('host', host), ('module', mod)):
+            files.append(str(Path(d, name + '.csv')))
+            Path(files[-1]).write_text('num,net,x,y\n' + ''.join(f'{p.num},{p.net},{p.at.real},0\n' for p in pins), 'utf-8')
+        args = (*files, '--face', 'front', '--turn', '0', '--max-shift', '0')
+        assert run(*args)[0] == 1 and run(*args, '--allow-float', '5V')[0] == 0
+        try:
+            run(*args, '--allow-float', 'NOPE')
+        except misplug.InputError:
+            pass
+        else:
+            raise AssertionError('--allow-float 写错网络名要报错')
+
 def test_keying_really_blocks_the_burning_poses():
     pins = header('GND', '3V3', 'SDA', '', '5V')
     best, wrong, _ = analyse(pins, pins)
