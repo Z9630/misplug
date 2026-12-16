@@ -151,10 +151,10 @@ def test_keying_retains_required_pairs_and_a_recheckable_pose():
     host, mod = header('', '', 'GND'), header('GND', '3V3', '3V3')
     best, wrong, _ = analyse(host, mod)
     expected, _ = best
-    keys, simulation, _ = keying(host, mod, best, wrong)
+    keys, simulation, _ = keying(host, mod, best, wrong, redundant=True)
     assert len(keys) == 1
     assert simulation[1] == 1   # 仍有风险，不能把部分改善当成全部消除
-    assert keying(host, mod, best, wrong, required=misplug.pair_ids(expected.pairs))[0] == []
+    assert keying(host, mod, best, wrong, required=misplug.pair_ids(expected.pairs), redundant=True)[0] == []
 
     fixed_host, fixed_mod, verified = misplug.keyed_pose(host, mod, expected, keys)
     assert len(fixed_mod) == 2 and sum(p.keyed for p in fixed_host) == 1
@@ -171,8 +171,27 @@ def test_keying_replays_offsets_even_if_full_reverse_is_blocked():
     assert len(keys) == 1 and simulation[1] == 1 and stats['tested'] == 1
     host, mod, _ = misplug.keyed_pose(pins, pins, best[0], keys)
     assert frozenset([(pins[0], pins[2]), (pins[2], pins[0])]) in brute_force(host, mod)
-    keys, simulation, stats = keying(pins, pins, best, wrong)
+    keys, simulation, stats = keying(pins, pins, best, wrong, redundant=True)
     assert len(keys) == 1 and simulation[1] == 1 and stats['candidates'] == 5 and stats['tested'] < 5
+
+
+def test_keying_defaults_to_pins_unwired_on_both_sides():
+    # 默认只用两边都没接线的脚；重复的地、电源要用户明确同意（--key-redundant），剪之前还得确认载流
+    pins = header('GND', '', '5V', 'GND')
+    best, wrong, _ = analyse(pins, pins)
+    keys, _, stats = keying(pins, pins, best, wrong)
+    assert [(h.num, m.num) for h, m in keys] == [('2', '2')] and stats['candidates'] == 1
+    host, mod = header('', '', 'GND'), header('GND', '3V3', '3V3')                     # 只有一边空的也不算
+    best, wrong, _ = analyse(host, mod)
+    assert keying(host, mod, best, wrong)[0] == [] and len(keying(host, mod, best, wrong, redundant=True)[0]) == 1
+    mcu = (f'{BASE}@J2', f'{MCU2}@J1', '--face', 'front', '--expect', 'J2.1=J1.2', '--expect', 'J2.12=J1.11')
+    text = run(*mcu)[1]
+    assert '堵住主板 J2.7 的孔，剪掉模块 J1.8 的针，模型中高风险插法由 14 种降到 2 种' in text and '--key-redundant' in text
+    text = run(*mcu, '--key-redundant')[1]                                              # 复现已发布的宣传片
+    assert '堵住主板 J2.7、J2.2 的孔，剪掉模块 J1.8、J1.1 的针，模型中高风险插法由 14 种降到 0 种' in text
+    assert '冗余的 GND 脚，剪之前请确认剩下的脚载流够用' in text
+    text = run(f'{BASE}@J3,J4', f'{CASES}/a4988.csv', '--role', 'module:VMOT=12V', '--role', 'module:VDD=3.3V')[1]
+    assert '建议：' not in text and '预留一个两边都不接的针位' in text
 
 
 def brute_force(host, mod, radius=1):
@@ -224,8 +243,8 @@ def test_demo_keys_block_each_original_burn_and_preserve_reference():
     import report
     anchors = {(('J2', '1'), ('J1', '2')), (('J2', '12'), ('J1', '11'))}
     for refs, source, count, kept, options, stop in (
-            ('J2', f'{MCU2}@J1', 14, 10, dict(face='front', required=anchors), '堵住 J2.7 会挡住 J1.5'),
-            ('J3,J4', f'{CASES}/a4988.csv', 10, 15, dict(roles={'VMOT': ('PWR', 12), 'VDD': ('PWR', 3.3)}),
+            ('J2', f'{MCU2}@J1', 14, 10, dict(face='front', required=anchors, key_redundant=True), '堵住 J2.7 会挡住 J1.5'),
+            ('J3,J4', f'{CASES}/a4988.csv', 10, 15, dict(roles={'VMOT': ('PWR', 12), 'VDD': ('PWR', 3.3)}, key_redundant=True),
              '堵住 J4.2 会挡住 a4988.L7')):
         host, mod = read(f'{BASE}@{refs}'), read(source)
         r = examine(host, mod, **options)
@@ -265,7 +284,7 @@ def test_grid_audit_matches_exhaustive_offsets_and_crosswise_contacts():
             ('J2', f'{MCU2}@J1', 135, 37, 19), ('J3,J4', f'{CASES}/a4988.csv', 183, 102, 59)):
         host, mod = read(f'{BASE}@{refs}'), read(source)
         roles = {} if refs == 'J2' else {'VMOT': ('PWR', 12), 'VDD': ('PWR', 3.3)}
-        r = examine(host, mod, roles=roles, audit=True)
+        r = examine(host, mod, roles=roles, audit=True, key_redundant=True)
         assert [group.risks for group in r.audits] == [original, remaining]
         assert r.audits[-1].cross == cross
         for group, keys in zip(r.audits, ([], r.keys)):
@@ -301,7 +320,7 @@ def test_grid_audit_rejects_irregular_geometry_and_keeps_warnings():
 def test_rpi40_power_evidence_and_indirect_voltage_conflict():
     pins = read(f'{CASES}/rpi40.csv')
     anchors = misplug.parse_expected(['1=1', '2=2'], pins, pins)
-    result = examine(pins, pins, required=anchors, face='front')
+    result = examine(pins, pins, required=anchors, face='front', key_redundant=True)
     assert {frozenset(p.pairs) for p in poses(pins, pins)[0]} == brute_force(pins, pins)
     assert len(result.wrong) == 19 and misplug.burn_count(result.wrong) == 17
     assert {h.num for h, _ in result.keys} == {'14', '39'} and result.simulated[1] == 0
@@ -419,7 +438,8 @@ def test_strapped_pins_are_not_power():
 def test_cases():
     for args, code, phrase in (
             ((f'{BASE}@J2', f'{MCU1}@J1', '--face', 'front', '--expect', 'J2.1=J1.2'), 2, '脚位是否画成镜像'),
-            ((f'{BASE}@J2', f'{MCU2}@J1'), 1, '高风险插法由 14 种降到 0 种'),
+            ((f'{BASE}@J2', f'{MCU2}@J1'), 1, '高风险插法由 14 种降到 2 种'),
+            ((f'{BASE}@J2', f'{MCU2}@J1', '--key-redundant'), 1, '高风险插法由 14 种降到 0 种'),
             ((f'{BASE}@J3,J4', f'{CASES}/a4988.csv'), 1, '12V 灌进信号脚：J4.1 12V ↔ a4988.L8 DIR'),
             ((f'{BASE}@J6', f'{CASES}/oled_gnd.csv'), 1, '电压不明'),
             ((f'{BASE}@J6', f'{CASES}/oled_vcc.csv'), 2, '参考插法存在严重冲突')):

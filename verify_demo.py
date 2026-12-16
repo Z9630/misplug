@@ -156,15 +156,20 @@ def record_risks(row, output, report, count, *, projected=None):
         row['projected_high_risk_candidates'] = projected
 
 
-def check_grid(row, output, report, *, driver=False, copy=False):
-    """分别核对常规方案的模拟结果和实际读回的副本，避免将两个检查范围混用。"""
+def check_grid(row, output, report, *, driver=False, copy=False, numbers=None):
+    """分别核对常规方案的模拟结果和实际读回的副本，避免将两个检查范围混用。默认数字是 --key-redundant 的方案。"""
     label = '防呆副本' if copy else '按建议模拟'
-    others, risks, cross = (265, 102, 59) if driver else (119, 37, 19)
+    others, risks, cross = numbers or ((265, 102, 59) if driver else (119, 37, 19))
     expected = f'{label} · 不限整格错位，{others} 种其他接法中有 {risks} 种高风险，含 90° / 270° 的 {cross} 种'
     require_text(row['id'], output, expected)
     require_text(row['id'], report, '网格扩展检查', f'{label} · 查看 {others} 种接法',
                  'J4.1 12V ↔ a4988.R8 GND' if driver else 'J2.9 STEP ↔ J1.2 12V')
     row['grid_after_keying'] = dict(other_connections=others, high_risk=risks, crosswise_high_risk=cross)
+
+
+def drc_counts(text):
+    return {board: [int(initial), int(checked)] for board, initial, checked in
+            re.findall(r'(?m)[\\/]([^\\/\r\n]+\.epcb2)：[^\r\n]+；DRC 错误 (\d+) → (\d+)$', text)}
 
 
 def csv_rows(path):
@@ -188,8 +193,7 @@ def verify_eda(run, out, name, args, expected, expected_risks, paired, *, csv_mo
         require_text(name, after, '可能的插错方式：3 种', '焊反面+向下错 1 位', '焊反面+转 180°+向右错 1 位')
         require(after.count('两块板的地没有接到一起') == 2, 'MCU 复查必须保留两种地线未连通的错插警告')
     require_text(name, report, '写回前检查', '写回后复查', f'{expected_risks} → 0', '实际装配时需实施')
-    drc = {board: [int(initial), int(checked)] for board, initial, checked in
-           re.findall(r'(?m)[\\/]([^\\/\r\n]+\.epcb2)：[^\r\n]+；DRC 错误 (\d+) → (\d+)$', text)}
+    drc = drc_counts(text)
     expected_drc = {'base_pcb.epcb2': [0, 0]}
     if not csv_module:
         expected_drc['mcu_v2_pcb.epcb2'] = [0, 0]
@@ -225,6 +229,24 @@ def verify_eda(run, out, name, args, expected, expected_risks, paired, *, csv_mo
     print(f'[通过] {name} · 同一份副本扩大至 2 个针距 · 仍有 {residual} 种高风险姿态')
 
 
+def verify_default_eda(run, out, args):
+    """默认只剪两边都没接线的脚：写回 J2.7 / J1.8，副本复查仍有 2 种高风险，与模拟一致。"""
+    name, folder = 'mcu-eda-default', 'mcu-eda-default-project'
+    row, text, _ = run(name, args, 1, fix=folder)
+    before, separator, after = text.partition('复查副本（按防呆已实施计算）')
+    require(separator, f'{name} 未执行副本复查')
+    require(sum(line.strip().startswith('[高风险] ') for line in after.splitlines()) == 2, f'{name} 复查应剩 2 种高风险')
+    require_text(name, after, '11/11 脚对上')
+    copy = out / folder / PROJECT.name
+    marked = [f'{p.ref}.{p.num}' for p in misplug.read(f'{copy / "pcb" / "base_pcb.epcb2"}@J2') if p.keyed]
+    removed = [f'{p.ref}.{p.num}' for p in misplug.read(f'{copy / "pcb" / "mcu_v2_pcb.epcb2"}@J1') if p.keyed]
+    require(marked == ['J2.7'] and removed == ['J1.8'], f'{name} 的标记与默认方案不一致：{marked} {removed}')
+    drc = drc_counts(text)
+    require(drc == {'base_pcb.epcb2': [0, 0], 'mcu_v2_pcb.epcb2': [0, 0]}, f'{name} 的 PCB DRC 计数不符合预期：{drc}')
+    row.update(project_copy=folder, high_risk_candidates=[14, 2], drc=drc, host_marked_pins=marked, module_cut_pins=removed)
+    print(f'[通过] {name} · 默认只剪空脚 · 写回 J2.7 / J1.8 · 模型 14 → 2 · PCB DRC 均为 0 → 0')
+
+
 def verify(out, log, summary, use_eda):
     def run(name, args, code, **options):
         return run_case(out, log, summary['cases'], name, args, code, **options)
@@ -240,18 +262,36 @@ def verify(out, log, summary, use_eda):
     print(f'[通过] MCU v1 · 退出码 2 · 镜像风险 · {pair}')
 
     row, text, html = run('mcu-v2', mcu_audit, 1)
-    require_text(row['id'], text, '预期插法', '12/12 脚对上')
+    require_text(row['id'], text, '预期插法', '12/12 脚对上', '堵住主板 J2.7 的孔，剪掉模块 J1.8 的针', '--key-redundant')
+    record_risks(row, text, html, 14, projected=2)
+    check_grid(row, text, html, numbers=(199, 97, 64))
+    print('[通过] MCU v2 · 退出码 1 · 12 对脚 · 默认只剪空脚，防呆模拟 14 → 2')
+
+    row, text, html = run('mcu-v2-redundant', (*mcu_audit, '--key-redundant'), 1)
+    require_text(row['id'], text, '堵住主板 J2.7、J2.2 的孔，剪掉模块 J1.8、J1.1 的针', '剪之前请确认剩下的脚载流够用')
     record_risks(row, text, html, 14, projected=0)
     check_grid(row, text, html)
-    print('[通过] MCU v2 · 退出码 1 · 12 对脚 · 防呆模拟 14 → 0')
+    print('[通过] MCU v2 · --key-redundant 复现宣传片 · 防呆模拟 14 → 0')
 
     row, text, html = run('a4988', driver_audit, 1)
     pair = 'J4.1 12V ↔ a4988.L8 DIR'
-    require_text(row['id'], text, f'转 180°：12V 灌进信号脚：{pair}')
+    require_text(row['id'], text, f'转 180°：12V 灌进信号脚：{pair}', '预留一个两边都不接的针位')
     require_text(row['id'], html, pair)
+    require('建议：' not in text, 'A4988 默认不应给出剪重复脚的方案')
+    record_risks(row, text, html, 10)
+    print(f'[通过] A4988 · 退出码 1 · 反插 {pair} · 默认没有只剪空脚的方案')
+
+    row, text, html = run('a4988-redundant', (*driver_audit, '--key-redundant'), 1)
+    require_text(row['id'], text, '堵住主板 J4.2 的孔，剪掉模块 a4988.R2 的针')
     record_risks(row, text, html, 10, projected=0)
     check_grid(row, text, html, driver=True)
-    print(f'[通过] A4988 · 退出码 1 · 反插 {pair} · 防呆模拟 10 → 0')
+    print('[通过] A4988 · --key-redundant · 防呆模拟 10 → 0')
+
+    row, text, _ = run('a4988-no-fix', DRIVER, 1, report=False, fix='a4988-no-fix-project',
+                       env={**os.environ, 'PATH': '', 'LCEDA_PRO': ''})
+    require_text(row['id'], text, '当前检查没有可写回的防呆方案')
+    require(not (out / 'a4988-no-fix-project').exists(), '没有方案时不应生成工程副本')
+    print('[通过] A4988 · 默认没有方案 · 不调用 EDA、不写副本')
 
     row, text, html = run('a4988-180', (*DRIVER, '--face', 'front', '--turn', '180'), 2)
     require_text(row['id'], text, '180°（指定）', '参考插法存在严重冲突', pair)
@@ -279,8 +319,12 @@ def verify(out, log, summary, use_eda):
     row, text, html = run('rpi40', rpi, 1)
     pair = 'rpi40.39 GND ↔ rpi40.2 5V'
     require_text(row['id'], text, '40/40 脚对上', f'转 180°：电源碰地：{pair}')
+    record_risks(row, text, html, 17)
+    print(f'[通过] 40 针 GPIO（样例外）· 退出码 1 · 转 180° {pair} · 默认没有只剪空脚的方案')
+    row, text, html = run('rpi40-redundant', (*rpi, '--key-redundant'), 1)
+    require_text(row['id'], text, '堵住主板 rpi40.14、rpi40.39 的孔')
     record_risks(row, text, html, 17, projected=0)
-    print(f'[通过] 40 针 GPIO（样例外）· 退出码 1 · 转 180° {pair} · 防呆模拟 17 → 0')
+    print('[通过] 40 针 GPIO · --key-redundant · 防呆模拟 17 → 0')
 
     row, text, _ = run('invalid-designator', (f'{BASE}@J999', f'{PCB}/mcu_v2_pcb.epcb2@J1'), 3, report=False)
     require_text(row['id'], text, '没有 J999')
@@ -299,19 +343,23 @@ def verify(out, log, summary, use_eda):
         summary['eda_already_connected'] = misplug.lceda('doctor').get('connected')
         verify_drc(log, summary)
         summary['eda_bridge_version'] = misplug.lceda('doctor').get('bridgeVersion')
-        verify_eda(run, out, 'mcu-eda', mcu_audit, 1, 14, 10)
-        verify_eda(run, out, 'a4988-eda', driver_audit, 1, 10, 15, csv_module=True)
+        verify_eda(run, out, 'mcu-eda', (*mcu_audit, '--key-redundant'), 1, 14, 10)
+        verify_eda(run, out, 'a4988-eda', (*driver_audit, '--key-redundant'), 1, 10, 15, csv_module=True)
+        verify_default_eda(run, out, mcu_v2)
 
 
 def write_index(out, summary):
     labels = {
-        'mcu-v1': '主控 v1 · 镜像接线', 'mcu-v2': '主控 v2 · 防呆模拟',
-        'a4988': 'A4988 · 枚举错插', 'a4988-180': 'A4988 · 锁定 180°',
+        'mcu-v1': '主控 v1 · 镜像接线', 'mcu-v2': '主控 v2 · 默认只剪空脚',
+        'mcu-v2-redundant': '主控 v2 · 允许剪重复脚', 'a4988': 'A4988 · 枚举错插',
+        'a4988-redundant': 'A4988 · 允许剪重复脚', 'a4988-no-fix': 'A4988 · 无方案不写回', 'a4988-180': 'A4988 · 锁定 180°',
         'oled-vcc': 'OLED · VCC 在前', 'oled-gnd': 'OLED · GND 在前',
-        'oled-voltage-unknown': 'OLED · 电压缺失', 'rpi40': '40 针 GPIO · 样例外', 'invalid-designator': '位号不存在',
+        'oled-voltage-unknown': 'OLED · 电压缺失', 'rpi40': '40 针 GPIO · 样例外',
+        'rpi40-redundant': '40 针 GPIO · 允许剪重复脚', 'invalid-designator': '位号不存在',
         'missing-file': '文件不存在', 'missing-eda': '模拟缺少 EDA',
         'mcu-eda': '主控 v2 · 副本复查', 'a4988-eda': 'A4988 · 副本复查',
         'mcu-eda-wide': '主控 v2 · 扩至两个针距', 'a4988-eda-wide': 'A4988 · 扩至两个针距',
+        'mcu-eda-default': '主控 v2 · 默认方案写回',
     }
     passed = summary['status'] == 'passed'
     mode = '含 EDA 工程写回' if summary['mode'] == 'eda' else '离线检查'
@@ -333,7 +381,8 @@ def write_index(out, summary):
     if passed:
         audited = [row for row in summary['cases'] if 'grid_after_keying' in row][-2:]
         body.append('<h2>同一套防呆，错得更远会怎样？</h2>'
-                    '<p>在默认范围内，高风险接法降到了零。如果模块能横过来，或只插进几根针，仍可能发生冲突。</p>'
+                    '<p>允许剪重复脚的方案（--key-redundant）在默认范围内把高风险接法降到了零。'
+                    '如果模块能横过来，或只插进几根针，仍可能发生冲突。</p>'
                     '<div class="grid" style="margin-bottom:10px">')
         for row in audited:
             data = row['grid_after_keying']
@@ -362,10 +411,11 @@ def write_index(out, summary):
     body.append('</tbody></table></div><p class="mute">1 表示需复核，2 表示参考接线冲突或无法插合，'
                 '3 表示输入或运行错误。破折号表示该项未统计。</p>')
     if passed:
-        body.append('<h2>复核重点</h2><p>主控 v2 模拟防呆后，默认范围内仍有两种错插地线不通。'
-                    'A4988 的信号名差异需要对照原理图。两项写回复查的预期退出码均为 1。</p>')
+        body.append('<h2>复核重点</h2><p>默认只剪两边都没接线的脚：主控 v2 模拟后仍有 2 种高风险，A4988 没有可用方案。'
+                    '加 --key-redundant 剪一根重复的地线可降到 0，但剪之前要确认载流，主控 v2 仍有两种错插地线不通。'
+                    'A4988 的信号名差异需要对照原理图。写回复查的预期退出码均为 1。</p>')
         if summary['mode'] == 'eda':
-            body.append('<p class="box lv3">高风险降至 0 适用于默认一个针距。保持同一份防呆方案，'
+            body.append('<p class="box lv3">--key-redundant 方案的高风险降至 0 适用于默认一个针距。保持同一份防呆方案，'
                         '将范围扩大到两个针距后，主控仍有 2 种、A4988 仍有 3 种高风险姿态。</p>')
     style = STYLE + 'body{max-width:880px}h1{font-size:32px;margin:10px 0}table{width:100%}td,th{padding:9px 6px;white-space:nowrap}a{color:var(--SIG)}.mute{margin-top:12px}'
     page = ('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'

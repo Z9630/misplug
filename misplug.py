@@ -574,8 +574,9 @@ def audit_grid(host, mod, reference, roles, aliases, label):
     return SimpleNamespace(label=label, rows=rows, summary=summary, risks=risks, cross=cross)
 
 
-def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=(), aliases=()):
-    """比较最多两对可牺牲脚。候选按重放下限排序，逐一重新枚举并核对预期连接和风险。"""
+def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=(), aliases=(), redundant=False):
+    """比较最多两对可牺牲脚。候选按重放下限排序，逐一重新枚举并核对预期连接和风险。
+    默认只用两边都没接线的脚；redundant 时也用只有一边接线、或重复的地、电源、信号脚（剪之前要确认载流）。"""
     expected, original_issues = best
     required = set(required)
     live = Counter((h.net, m.net) for h, m in expected.pairs if h.net and m.net)
@@ -588,7 +589,7 @@ def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=(), alia
         return 4 if 'PWR' in kinds else 2 if kinds == {'GND'} else 3
 
     eligible = sorted((p for p in expected.pairs if (pin_id(p[0]), pin_id(p[1])) not in required
-                       and live[p[0].net, p[1].net] != 1),
+                       and live[p[0].net, p[1].net] != 1 and (redundant or not (p[0].net or p[1].net))),
                       key=lambda p: (cost(p), pin_id(p[0]), pin_id(p[1])))
     touched = {p for lv, _, pose, _ in wrong if lv == BURN for pair in pose.pairs for p in pair}
     baseline = burn_count(wrong)
@@ -660,7 +661,7 @@ def keying(host, mod, best, wrong, max_shift=1, *, roles=None, required=(), alia
 
 
 def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=None, cut=(), audit=False,
-            reference=(), reference_face=None, aliases=()):
+            reference=(), reference_face=None, aliases=(), key_redundant=False):
     """检查一遍。结论供命令行、网页报告和测试共用。"""
     if turn is not None and (not face or turn not in (0, 90, 180, 270)):
         raise InputError('--turn 需要同时指定 --face，角度可选 0、90、180、270')
@@ -738,7 +739,9 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=
     r.summary = f'可能的插错方式：{len(wrong)} 种' + (f'，其中 {clear} 种未见异常' if clear else '')
     if burn_count(wrong) and not reference and not (r.ambiguous or partial or inferred_flip or level >= RISK):
         r.keys, r.simulated, r.search = keying(host, mod, (r.pose, r.issues), wrong, max_shift,
-                                              roles=roles, required=anchors, aliases=aliases)
+                                              roles=roles, required=anchors, aliases=aliases, redundant=key_redundant)
+        tip = ('可以在设计里预留一个两边都不接的针位，或换带防呆结构的插座（如 XH、牛角座）；'
+               '确认载流够用时，可加 --key-redundant 允许用重复的地、电源或信号脚。')
         if r.keys:
             holes, cuts = zip(*r.keys)
             names = lambda pins: '、'.join(f'{p.ref}.{p.num}' for p in pins)
@@ -752,13 +755,17 @@ def examine(host, mod, max_shift=1, *, roles=None, required=(), face=None, turn=
             spare = [h for h, m in r.keys if h.net and m.net]
             if spare:
                 r.advice.append(f'{names(spare)} 是冗余的 {"、".join(sorted({p.net for p in spare}))} 脚，剪之前请确认剩下的脚载流够用')
+            # 解析时只连一个焊盘的网络也算没接线，图纸上空着不代表实物上没用
+            r.advice.append('动手前请对照实物，确认要剪的针、要堵的孔确实没有用到。')
+            if r.simulated[1] and not key_redundant:
+                r.advice.append('只用两边都没接线的脚挡不全。' + tip)
             # 独立穷举（不设错位上限）显示：错得更远、只插进几根针时仍可能接触，见 README「模型边界」
             r.advice.append(f'上述数字只统计最多错 {max_shift} 个针距的范围。横插或只插入少数几根针时仍可能接触，请核对机械限位。')
         else:
             reason = (f'比较 {r.search["candidates"]} 个候选，完整复算 {r.search["tested"]} 个，均未同时通过接线与风险验证。'
                       if r.search['tested'] else f'比较 {r.search["candidates"]} 个候选，都挡不住原有的高风险插法。'
                       if r.search['candidates'] else '没有可调整且能影响高风险插法的脚对。')
-            r.advice = [reason, '可以考虑带防呆结构的接插件（如 XH、牛角座）。']
+            r.advice = [reason, '可以考虑带防呆结构的接插件（如 XH、牛角座）。' if key_redundant else tip]
     if audit:
         label = '防呆副本' if r.model_keys else '当前接口'
         r.audits.append(audit_grid(host, mod, pair_ids(r.pose.pairs), roles, aliases, label))
@@ -1106,6 +1113,8 @@ def main(argv=None):
                     help='指定必须配对的引脚，如 J2.1=J1.2，可重复；只定位置，两边的名字照常核对')
     ap.add_argument('--alias', action='append', default=[], metavar='主板网络=模块网络',
                     help='两边名字不同、但已核对是同一根信号，如 SHT_SDA=GPIO6，可重复；只用于信号名')
+    ap.add_argument('--key-redundant', action='store_true',
+                    help='防呆也可剪只有一边接线、或重复的地、电源、信号脚（剪之前确认载流）。默认只用两边都没接线的脚')
     ap.add_argument('--face', choices=('front', 'back'), help='指定模块正面或背面朝上')
     ap.add_argument('--turn', type=int, choices=(0, 90, 180, 270),
                     help='与 --face 同用，锁定参考装配角度。背面先反转 y，再相对输入坐标逆时针旋转')
@@ -1130,7 +1139,8 @@ def main(argv=None):
     mod = read(args.module) if args.module else host
     roles = parse_roles(args.role, host, mod)
     criteria = dict(max_shift=args.max_shift, roles=roles, aliases=parse_aliases(args.alias, host, mod, roles),
-                    required=parse_expected(args.expect, host, mod), face=args.face, turn=args.turn, audit=args.audit_grid)
+                    required=parse_expected(args.expect, host, mod), face=args.face, turn=args.turn, audit=args.audit_grid,
+                    key_redundant=args.key_redundant)
     result = check_boards(host, mod, criteria)
     print_result(result)
     after, changes = None, ()
