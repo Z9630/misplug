@@ -378,7 +378,9 @@ def pair_ids(pairs):
 
 
 def normalized(net):
-    return re.sub(r'[^A-Z0-9]', '', net.upper())
+    """去掉符号再比较。末尾的 +、- 是差分极性（USB_D+ 对 USB_DP），开头的 - 是负电压，都要留下。"""
+    n = re.sub(r'[-−－]$', 'N', re.sub(r'\+$', 'P', net.upper().strip()))
+    return re.sub(r'[^A-Z0-9]', '', re.sub(r'^[-−－]', 'N', n))
 
 
 def same(a, b):

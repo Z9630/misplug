@@ -125,6 +125,16 @@ def test_negative_voltages_keep_their_sign():
     pins = header('GND', 'VEE')
     assert misplug.parse_roles(['module:VEE=-5V'], pins, pins)[('module', 'VEE')] == ('PWR', -5)
 
+def test_differential_pairs_keep_polarity():
+    same = misplug.same
+    assert same('USB_D+', 'USB_D+') and same('USB_D+', 'USB_DP') and same('+5V', '5V')
+    assert not same('USB_D+', 'USB_D-') and not same('-5V', '5V')
+    pins = lambda *nets: header('GND', *nets, 'GND')
+    assert not judge(misplug.Pose(False, 1, 0, list(zip(pins('USB_D+', 'USB_D-'), pins('USB_D+', 'USB_D-')))))
+    swapped = judge(misplug.Pose(False, 1, 0, list(zip(pins('USB_D+', 'USB_D-'), pins('USB_D-', 'USB_D+')))))
+    assert [i.level for i in swapped] == [MISWIRED, MISWIRED], swapped           # 两根线都要报出来
+    assert {h.num for i in swapped for h, _ in i.pairs} == {'2', '3'}
+
 def test_keying_really_blocks_the_burning_poses():
     pins = header('GND', '3V3', 'SDA', '', '5V')
     best, wrong, _ = analyse(pins, pins)
