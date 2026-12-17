@@ -27,6 +27,11 @@ BASE = f'{PCB}/base_pcb.epcb2'
 MCU = ('--face', 'front', '--expect', 'J2.1=J1.2', '--expect', 'J2.12=J1.11')
 DRIVER = (f'{BASE}@J3,J4', 'cases/a4988.csv', '--role', 'module:VMOT=12V', '--role', 'module:VDD=3.3V')
 OLED = ('--face', 'front', '--expect', 'J6.1=1')
+V3 = CASES / 'misplug-v3'
+V3_PCB = 'cases/misplug-v3/pcb'
+MCU_V3 = (f'{V3_PCB}/base_v3_pcb.epcb2@J2', f'{V3_PCB}/mcu_v3_pcb.epcb2@J1',
+          '--face', 'front', '--expect', 'J2.3=J1.4', '--expect', 'J2.14=J1.13')
+V3_GRID_PAIR = 'J2.8 SDA ↔ J1.4 12V'  # 只在网格扩展检查里出现的接触脚对
 
 
 class VerificationError(Exception):
@@ -43,15 +48,15 @@ def require(condition, message):
 
 
 def source_hashes():
-    files = [p for p in PROJECT.rglob('*') if p.is_file()] + list(CASES.glob('*.csv'))
-    require((PROJECT / 'misplug-demo.eprj3').is_file(), '缺少示例工程')
+    files = [p for root in (PROJECT, V3) for p in root.rglob('*') if p.is_file()] + list(CASES.glob('*.csv'))
+    require((PROJECT / 'misplug-demo.eprj3').is_file() and (V3 / 'misplug-v3.eprj3').is_file(), '缺少示例工程')
     return {p.relative_to(HERE).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(files)}
 
 
-def check_boards(log, timing):
+def check_boards(log, timing, root):
     with tempfile.TemporaryDirectory(prefix='misplug-drc-') as stage:
-        copy = shutil.copytree(PROJECT, Path(stage) / PROJECT.name)
-        project = copy / 'misplug-demo.eprj3'
+        copy = shutil.copytree(root, Path(stage) / root.name)
+        project = copy / f'{root.name}.eprj3'
         pcbs = json.loads(project.read_text(encoding='utf-8'))['profile']['pcbs']
         start = time.monotonic()
         opened = misplug.lceda('open', '--path', project.as_posix(), '--headless', 'true')
@@ -80,32 +85,34 @@ def check_boards(log, timing):
 
 
 def verify_drc(log, summary):
-    print('正在检查三块示例板的原理图及 PCB…', flush=True)
-    for attempt in range(2):
-        try:
-            timing = {}
-            summary.setdefault('eda_timings', []).append(timing)
-            rows = check_boards(log, timing)
-            break
-        except DrcTimeout as error:
-            if attempt:
-                raise
-            # 仅读取一次性副本，原会话已经关闭。另建工程与会话，保留首次失败详情。
-            summary['drc_first_timeout'] = str(error)
-            print(error, file=log, flush=True)
-            print('首次检查超时，换用新副本重试一次。', flush=True)
-    summary['board_drc'] = rows
-    profile = json.loads((PROJECT / 'misplug-demo.eprj3').read_text(encoding='utf-8'))['profile']
-    expected = {(s['name'], page_id, pcb_id) for sid, s in profile['schematics'].items()
-                for page_id, page in profile['sheets'].items() if page['schematic_uuid'] == sid
-                for pcb_id, pcb in profile['pcbs'].items() if pcb['board'] == s['board']}
-    require(isinstance(rows, list) and len(rows) == len(expected) == 3 and all(isinstance(r, dict) for r in rows)
-            and {(r.get('board'), r.get('page_id'), r.get('pcb_id')) for r in rows} == expected,
-            'DRC 覆盖范围与示例工程不符')
-    for row in rows:
-        require(all(type(row.get(field)) is int and row[field] == 0
-                    for field in ('sch_errors', 'sch_warnings', 'pcb_violations')), f'DRC 检查未通过：{row}')
-        print(f'[通过] {row["board"]} · 原理图 0 错误 0 警告 · PCB 0 违规')
+    summary['board_drc'] = []
+    for root, boards in ((PROJECT, 3), (V3, 2)):
+        print(f'正在检查 {root.name} 的 {boards} 块板的原理图及 PCB…', flush=True)
+        for attempt in range(2):
+            try:
+                timing = {}
+                summary.setdefault('eda_timings', []).append(timing)
+                rows = check_boards(log, timing, root)
+                break
+            except DrcTimeout as error:
+                if attempt:
+                    raise
+                # 仅读取一次性副本，原会话已经关闭。另建工程与会话，保留首次失败详情。
+                summary['drc_first_timeout'] = str(error)
+                print(error, file=log, flush=True)
+                print('首次检查超时，换用新副本重试一次。', flush=True)
+        summary['board_drc'] += rows if isinstance(rows, list) else [rows]
+        profile = json.loads((root / f'{root.name}.eprj3').read_text(encoding='utf-8'))['profile']
+        expected = {(s['name'], page_id, pcb_id) for sid, s in profile['schematics'].items()
+                    for page_id, page in profile['sheets'].items() if page['schematic_uuid'] == sid
+                    for pcb_id, pcb in profile['pcbs'].items() if pcb['board'] == s['board']}
+        require(isinstance(rows, list) and len(rows) == len(expected) == boards and all(isinstance(r, dict) for r in rows)
+                and {(r.get('board'), r.get('page_id'), r.get('pcb_id')) for r in rows} == expected,
+                f'DRC 覆盖范围与 {root.name} 不符')
+        for row in rows:
+            require(all(type(row.get(field)) is int and row[field] == 0
+                        for field in ('sch_errors', 'sch_warnings', 'pcb_violations')), f'DRC 检查未通过：{row}')
+            print(f'[通过] {row["board"]} · 原理图 0 错误 0 警告 · PCB 0 违规')
 
 
 def run_case(out, log, records, name, args, expected, *, report=True, fix=None, env=None):
@@ -162,14 +169,14 @@ def record_risks(row, output, report, count, *, projected=None):
         row['projected_high_risk_candidates'] = projected
 
 
-def check_grid(row, output, report, *, driver=False, copy=False, numbers=None):
+def check_grid(row, output, report, *, driver=False, copy=False, numbers=None, pair=None):
     """分别核对常规方案的模拟结果和实际读回的副本，避免将两个检查范围混用。默认数字是 --key-redundant 的方案。"""
     label = '防呆副本' if copy else '按建议模拟'
     others, risks, cross = numbers or ((265, 102, 59) if driver else (119, 37, 19))
     expected = f'{label} · 不限整格错位，{others} 种其他接法中有 {risks} 种高风险，含 90° / 270° 的 {cross} 种'
     require_text(row['id'], output, expected)
     require_text(row['id'], report, '网格扩展检查', f'{label} · 查看 {others} 种接法',
-                 'J4.1 12V ↔ a4988.R8 GND' if driver else 'J2.9 STEP ↔ J1.2 12V')
+                 pair or ('J4.1 12V ↔ a4988.R8 GND' if driver else 'J2.9 STEP ↔ J1.2 12V'))
     row['grid_after_keying'] = dict(other_connections=others, high_risk=risks, crosswise_high_risk=cross)
 
 
@@ -253,6 +260,35 @@ def verify_default_eda(run, out, args):
     print(f'[通过] {name} · 默认只剪空脚 · 写回 J2.7 / J1.8 · 模型 14 → 2 · PCB DRC 均为 0 → 0')
 
 
+def verify_v3_eda(run, out):
+    """v3 默认方案写回：只剪两边都没接线的脚 J2.2、J2.9 / J1.1、J1.10，副本复查 15 → 0，再扩大到两个针距。"""
+    name, folder = 'mcu-v3-eda', 'mcu-v3-eda-project'
+    row, text, report = run(name, (*MCU_V3, '--audit-grid'), 1, fix=folder)
+    before, separator, after = text.partition('复查副本（按防呆已实施计算）')
+    require(separator, f'{name} 未执行副本复查')
+    require(sum(line.strip().startswith('[高风险] ') for line in before.splitlines()) == 15, f'{name} 写回前应有 15 种高风险')
+    require(not any(line.strip().startswith('[高风险] ') for line in after.splitlines()), f'{name} 复查仍存在高风险')
+    require_text(name, before, '工程只读预检通过')
+    require_text(name, after, '12/12 脚对上', '可能的插错方式：2 种', '焊反面+向下错 1 位')
+    require_text(name, report, '写回前检查', '写回后复查', '15 → 0')
+    check_grid(row, after, report, copy=True, numbers=(167, 74, 52), pair=V3_GRID_PAIR)
+    drc = drc_counts(text)
+    require(drc == {'base_v3_pcb.epcb2': [0, 0], 'mcu_v3_pcb.epcb2': [0, 0]}, f'{name} 的 PCB DRC 计数不符合预期：{drc}')
+    pcb = out / folder / V3.name / 'pcb'
+    marked = sorted(f'{p.ref}.{p.num}' for p in misplug.read(f'{pcb / "base_v3_pcb.epcb2"}@J2') if p.keyed)
+    removed = sorted(f'{p.ref}.{p.num}' for p in misplug.read(f'{pcb / "mcu_v3_pcb.epcb2"}@J1') if p.keyed)
+    require(marked == ['J2.2', 'J2.9'] and removed == ['J1.1', 'J1.10'], f'{name} 的标记与建议不一致：{marked} {removed}')
+    row.update(project_copy=folder, high_risk_candidates=[15, 0], drc=drc, model_paired_pins=12,
+               host_marked_pins=marked, module_cut_pins=removed)
+    print(f'[通过] {name} · 写回 J2.2、J2.9 / J1.1、J1.10 · 模型 15 → 0 · PCB DRC 均为 0 → 0')
+
+    wide = (f'{pcb / "base_v3_pcb.epcb2"}@J2', f'{pcb / "mcu_v3_pcb.epcb2"}@J1', *MCU_V3[2:], '--max-shift', '2')
+    row, text, report = run(name + '-wide', wide, 1)
+    record_risks(row, text, report, 3)
+    require_text(name, text, '转 180°+向左错 2 位')
+    print(f'[通过] {name} · 同一份副本扩大至 2 个针距 · 仍有 3 种高风险姿态')
+
+
 def verify(out, log, summary, use_eda):
     def run(name, args, code, **options):
         return run_case(out, log, summary['cases'], name, args, code, **options)
@@ -278,6 +314,14 @@ def verify(out, log, summary, use_eda):
     record_risks(row, text, html, 14, projected=0)
     check_grid(row, text, html)
     print('[通过] MCU v2 · --key-redundant 复现宣传片 · 防呆模拟 14 → 0')
+
+    row, text, html = run('mcu-v3', (*MCU_V3, '--audit-grid'), 1)
+    require_text(row['id'], text, '14/14 脚对上', '堵住主板 J2.2、J2.9 的孔，剪掉模块 J1.1、J1.10 的针',
+                 '实施后另有 1 种错插需要复核：焊反面+向下错 1 位')
+    require('载流' not in text, 'v3 默认方案只剪两边都没接线的脚，不应剪重复脚')
+    record_risks(row, text, html, 15, projected=0)
+    check_grid(row, text, html, numbers=(167, 74, 52), pair=V3_GRID_PAIR)
+    print('[通过] MCU v3 · 退出码 1 · 接口加宽一列空针 · 默认只剪空脚，防呆模拟 15 → 0，不剪地线')
 
     row, text, html = run('a4988', driver_audit, 1)
     pair = 'J4.1 12V ↔ a4988.L8 DIR'
@@ -352,6 +396,7 @@ def verify(out, log, summary, use_eda):
         verify_eda(run, out, 'mcu-eda', (*mcu_audit, '--key-redundant'), 1, 14, 10)
         verify_eda(run, out, 'a4988-eda', (*driver_audit, '--key-redundant'), 1, 10, 15, csv_module=True)
         verify_default_eda(run, out, mcu_v2)
+        verify_v3_eda(run, out)
 
 
 def write_index(out, summary):
@@ -365,7 +410,8 @@ def write_index(out, summary):
         'missing-file': '文件不存在', 'missing-eda': '模拟缺少 EDA',
         'mcu-eda': '主控 v2 · 副本复查', 'a4988-eda': 'A4988 · 副本复查',
         'mcu-eda-wide': '主控 v2 · 扩至两个针距', 'a4988-eda-wide': 'A4988 · 扩至两个针距',
-        'mcu-eda-default': '主控 v2 · 默认方案写回',
+        'mcu-eda-default': '主控 v2 · 默认方案写回', 'mcu-v3': '主控 v3 · 接口加宽一列空针',
+        'mcu-v3-eda': '主控 v3 · 默认方案写回', 'mcu-v3-eda-wide': '主控 v3 · 扩至两个针距',
     }
     passed = summary['status'] == 'passed'
     mode = '含 EDA 工程写回' if summary['mode'] == 'eda' else '离线检查'
@@ -379,13 +425,14 @@ def write_index(out, summary):
     else:
         if summary.get('board_drc'):
             bridge = escape(str(summary.get('eda_bridge_version') or '版本未知'))
-            body.append(f'<p class="box lv0">嘉立创 EDA {bridge}　·　底板及两版主控板的原理图与 PCB 均通过 DRC。'
-                        '两次写回均未新增 PCB 违规。</p>')
+            body.append(f'<p class="box lv0">嘉立创 EDA {bridge}　·　示例工程和 v3 工程共五块板的原理图与 PCB 均通过 DRC。'
+                        '每次写回均未新增 PCB 违规。</p>')
         size = len(summary['source_sha256']['before'])
         body.append(f'<p class="mute">{size} 个输入文件校验一致。验收通过表示诊断符合预期。'
                     '高风险计数仅限当前模型，实际装配还需验证。</p>')
     if passed:
-        audited = [row for row in summary['cases'] if 'grid_after_keying' in row][-2:]
+        wanted = ('mcu-eda', 'a4988-eda') if summary['mode'] == 'eda' else ('mcu-v2-redundant', 'a4988-redundant')
+        audited = [row for row in summary['cases'] if row['id'] in wanted]
         body.append('<h2>同一套防呆，错得更远会怎样？</h2>'
                     '<p>允许剪重复脚的方案（--key-redundant）在默认范围内把高风险接法降到了零。'
                     '如果模块能横过来，或只插进几根针，仍可能发生冲突。</p>'
@@ -419,7 +466,9 @@ def write_index(out, summary):
     if passed:
         body.append('<h2>复核重点</h2><p>默认只剪两边都没接线的脚：主控 v2 模拟后仍有 2 种高风险，A4988 没有可用方案。'
                     '加 --key-redundant 剪一根重复的地线可降到 0，但剪之前要确认载流，主控 v2 仍有两种错插地线不通。'
-                    'A4988 的信号名差异需要对照原理图。写回复查的预期退出码均为 1。</p>')
+                    'A4988 的信号名差异需要对照原理图。写回复查的预期退出码均为 1。</p>'
+                    '<p>主控 v3 把接口加宽一列两边都不接线的针位，默认方案就从 15 降到 0，不用剪地线。'
+                    '仍有 1 种错插两块板的地不通，需要复核；错到两个针距时仍有 3 种高风险。</p>')
         if summary['mode'] == 'eda':
             body.append('<p class="box lv3">--key-redundant 方案的高风险降至 0 适用于默认一个针距。保持同一份防呆方案，'
                         '将范围扩大到两个针距后，主控仍有 2 种、A4988 仍有 3 种高风险姿态。</p>')

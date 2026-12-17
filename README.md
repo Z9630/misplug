@@ -10,7 +10,7 @@ DRC 是设计规则检查，分别检查每块板。要看两块板接在一起�
 
 ## 安装与运行
 
-检查使用 Python 3.11 标准库。下载完整仓库，在本目录运行下面的命令即可离线复现 15 项检查。输出目录必须是新目录，打开其中的 `index.html` 可查看报告、终端记录和源文件校验结果。
+检查使用 Python 3.11 标准库。下载完整仓库，在本目录运行下面的命令即可离线复现 16 项检查。输出目录必须是新目录，打开其中的 `index.html` 可查看报告、终端记录和源文件校验结果。
 
 ```text
 python verify_demo.py --out demo-results
@@ -42,7 +42,7 @@ python misplug.py "底板.epcb2@J2" "模块.epcb2@J1" --face front --expect J2.1
 
 ## 三个可运行案例
 
-[步进滑台示例工程](cases/misplug-demo) 含一块底板和两版主控小板。底板上的主控、A4988 和 OLED 插座分别对应三个案例。A4988 和两种 OLED 引脚表随仓库提供，代表下面演示的接线版本。
+[步进滑台示例工程](cases/misplug-demo) 含一块底板和两版主控小板，[v3 工程](cases/misplug-v3) 是把主控接口加宽一列空针的改版。底板上的主控、A4988 和 OLED 插座分别对应三个案例。A4988 和两种 OLED 引脚表随仓库提供，代表下面演示的接线版本。
 
 ### 案例 1 · 主控小板的引脚画镜像了
 
@@ -75,6 +75,16 @@ Windows 偶尔会短暂占用已核验的副本目录。若发布受阻，程序
 宣传短视频展示的是第二条命令：加 `--key-redundant` 后再堵 J2.2、剪 J1.1（一根重复的地线），高风险从 14 种降到 0，正插保留 10 对脚，DRC 同样为 0 → 0。正面转 180° 时，堵孔 J2.7 会挡住 J1.5，J2.2 会挡住 J1.12。剪地线之前要确认剩下的地线载流够用。
 
 **两种方案的复查预期退出码都是 1。** `--key-redundant` 方案在默认错一位的范围内，另有 3 种翻面加错位仍能部分插合。其中两种地线不通，一种未见异常。高风险计数只统计模型分为「高风险」的姿态。剩余并联脚位的载流能力和机械阻挡效果还需实测。
+
+#### v3 · 接口加宽一列空针，不剪地线
+
+v2 只剪空脚时还剩 2 种高风险。[v3 工程](cases/misplug-v3) 把主控接口从 2×6 加宽到 2×7，新增的一列放在原 1、2 脚外侧，两边都不接线，原第 n 脚变成新第 n+2 脚，其余连线与 v2 相同。两块板的原理图 0 错误、0 警告，PCB 0 违规。
+
+```text
+python misplug.py cases/misplug-v3/pcb/base_v3_pcb.epcb2@J2 cases/misplug-v3/pcb/mcu_v3_pcb.epcb2@J1 --face front --expect J2.3=J1.4 --expect J2.14=J1.13 --html mcu-v3.html
+```
+
+预期退出码 1，19 种错插中 15 种高风险。默认方案只用两边都没接线的脚：堵住主板 J2.2、J2.9，剪掉模块 J1.1、J1.10，模型中的高风险降到 0，不用剪地线。焊反面加向下错 1 位时两块板的地不通，这一种需要复核。命令末尾加 `--fix out-mcu-v3` 可以写回，两块 PCB 的 DRC 均为 0 → 0，正插保留 12 对脚。
 
 当前检查没有可写回的方案时，`--fix` 会打印提示并返回本次检查的退出码。此时 `--html` 记录原始检查结果。
 
@@ -139,13 +149,13 @@ python test_misplug.py
 
 上述 33 项测试包含独立网格穷举、错误注入、Qwiic 对照、模拟 EDA 超时及副本发布受阻，不需要安装 EDA。请使用正常模式运行，避免 `python -O` 禁用断言。
 
-安装嘉立创 EDA 专业版后可一次运行 20 项检查，并在临时副本上逐板检查 DRC。下列命令会保留三份写回后的工程：默认方案一份，`--key-redundant` 方案两份。
+安装嘉立创 EDA 专业版后可一次运行 23 项检查，并在临时副本上逐板检查 DRC。下列命令会保留四份写回后的工程：主控 v2 和 v3 的默认方案各一份，`--key-redundant` 方案两份。
 
 ```text
 python verify_demo.py --eda --out demo-eda
 ```
 
-打开 `demo-eda/index.html`。验收脚本核对实际诊断、退出码、HTML、写回脚位和 16 个原始输入文件的 SHA-256。所有预期得到满足时脚本返回 0。具体案例出现预期的冲突或输入错误也算通过。只读预检最多检查两次。预检通过后，若只读 DRC 调用明确超时，验收脚本会关闭会话，换新副本重试一次并记录。写回失败会中止验收。
+打开 `demo-eda/index.html`。验收脚本核对实际诊断、退出码、HTML、写回脚位和 24 个原始输入文件的 SHA-256。所有预期得到满足时脚本返回 0。具体案例出现预期的冲突或输入错误也算通过。只读预检最多检查两次。预检通过后，若只读 DRC 调用明确超时，验收脚本会关闭会话，换新副本重试一次并记录。写回失败会中止验收。
 
 ### 立项目标验收表
 
@@ -156,9 +166,9 @@ python verify_demo.py --eda --out demo-eda
 | 离线读取、三组可运行案例、带图报告 | `index.html`、`mcu-v1.html`、`a4988-180.html`、`oled-vcc.html` | 镜像时 12V 碰地，驱动反插时 12V 碰 DIR，屏幕版本不符时 3.3V 碰地。三项指定错误装配均返回 2 |
 | 旋转、翻面、错位的接线逐一核对 | `test_no_pose_is_missed`、`test_grid_audit_matches_exhaustive_offsets_and_crosswise_contacts` | 对随附接口按接触脚对集合比对。主控 v2 与 A4988 防呆前后，整格平移含横插均与独立穷举一致 |
 | 注入错误检出率 ≥ 95% | `test_injected_faults_are_found` | 同一示例底板三个接口的 550 个单点错误，自动推定 548/550（99.6%），已知正面 0° 时 550/550 |
-| 正插保留、示例高风险降至 0 | `mcu-eda-default.html`、`mcu-eda.html`、`a4988-eda.html` | 默认只剪两边都空的脚：主控 v2 为 14 → 2，A4988 没有可用方案。加 `--key-redundant`（剪一根重复的地线，需确认载流）：一个针距内 14 → 0、10 → 0，正插保留 10、15 对脚，两项仍需复核。扩大范围的结果见下表 |
-| 原理图与 PCB 设计检查，副本写回不新增 PCB 违规 | `summary.json` 的 `board_drc`、`cases` 和三份工程副本 | 三块板原理图各 0 错误、0 警告，PCB 各 0 违规。修改前后逐项对比 PCB 违规，核对属性和 KEY 丝印，均通过 |
-| 缺文件、错位号、无 EDA 均安全退出 | `terminal.log`、`summary.json` 的 `source_sha256` | 三个异常均返回 3，未发布不完整副本，16 个原始输入文件校验一致 |
+| 正插保留、示例高风险降至 0 | `mcu-eda-default.html`、`mcu-eda.html`、`a4988-eda.html`、`mcu-v3-eda.html` | 默认只剪两边都空的脚：主控 v2 为 14 → 2，A4988 没有可用方案。加 `--key-redundant`（剪一根重复的地线，需确认载流）：一个针距内 14 → 0、10 → 0，正插保留 10、15 对脚，两项仍需复核。主控 v3 加一列空针后，默认方案即为 15 → 0，正插保留 12 对脚，不剪地线，一项需复核。扩大范围的结果见下表 |
+| 原理图与 PCB 设计检查，副本写回不新增 PCB 违规 | `summary.json` 的 `board_drc`、`cases` 和四份工程副本 | 示例工程三块板和 v3 工程两块板的原理图各 0 错误、0 警告，PCB 各 0 违规。修改前后逐项对比 PCB 违规，核对属性和 KEY 丝印，均通过 |
+| 缺文件、错位号、无 EDA 均安全退出 | `terminal.log`、`summary.json` 的 `source_sha256` | 三个异常均返回 3，未发布不完整副本，24 个原始输入文件校验一致 |
 | 中文说明、标准库工具、公开交付 | 本文、[主程序](misplug.py)、[报告](report.py)、[调用指南](SKILL.md) | 本地已验证，已在 GitHub 以 MIT 许可证开源，宣传短视频已发布 |
 
 注入测试只统计按原姿态插入时接通网络发生变化的样本。相对原板新增诊断计为检出。自动推定漏掉的两例是 OLED 镜像和 A4988 整排倒序。此时模块旋转 180° 后仍能找到与原板相似的接线，工具无法据此知道实际安装方向。第二组测试事先固定了这批图纸的正面和角度。两组使用相同的 550 个样本，结果只描述这组回归测试，不能外推到其他工程。
@@ -167,10 +177,11 @@ python verify_demo.py --eda --out demo-eda
 
 **把同一份副本的搜索范围加倍，会怎样？** `verify_demo.py --eda` 写回后会直接重读副本，保留原来的防呆脚位，将最大错位从 1 个针距改成 2 个针距。结果如下。
 
-| `--key-redundant` 防呆副本 | 最多错一个针距 | 最多错两个针距 | 新增范围内的高风险接触举例 |
+| 防呆副本 | 最多错一个针距 | 最多错两个针距 | 新增范围内的高风险接触举例 |
 |---|---:|---:|---|
-| MCU v2 | 0 种高风险 | 2 种高风险 | 右移一位并上移一位，J2.4 GND 碰到 J1.2 12V |
-| A4988 | 0 种高风险 | 3 种高风险 | 下移两位，J4.3 M2B 碰到 R1 VMOT（12V） |
+| MCU v2 · `--key-redundant` | 0 种高风险 | 2 种高风险 | 右移一位并上移一位，J2.4 GND 碰到 J1.2 12V |
+| A4988 · `--key-redundant` | 0 种高风险 | 3 种高风险 | 下移两位，J4.3 M2B 碰到 R1 VMOT（12V） |
+| MCU v3 · 默认，只剪空脚 | 0 种高风险 | 3 种高风险 | 转 180° 并左移两位，J2.6 GND 碰到 J1.6 3V3 |
 
 选择检查范围时要看实物可能移动多少。如果外壳没有限制这种偏移，需要继续调整机械结构。
 
@@ -179,6 +190,7 @@ python verify_demo.py --eda --out demo-eda
 ```text
 python misplug.py cases/misplug-demo/pcb/base_pcb.epcb2@J2 cases/misplug-demo/pcb/mcu_v2_pcb.epcb2@J1 --face front --expect J2.1=J1.2 --expect J2.12=J1.11 --audit-grid --html mcu-grid.html
 python misplug.py cases/misplug-demo/pcb/base_pcb.epcb2@J3,J4 cases/a4988.csv --role module:VMOT=12V --role module:VDD=3.3V --audit-grid --html a4988-grid.html
+python misplug.py cases/misplug-v3/pcb/base_v3_pcb.epcb2@J2 cases/misplug-v3/pcb/mcu_v3_pcb.epcb2@J1 --face front --expect J2.3=J1.4 --expect J2.14=J1.13 --audit-grid --html mcu-v3-grid.html
 ```
 
 | 同一防呆方案 | 允许任意整格错位，0° / 180° | 另查横插，90° / 270° | 合计高风险接法 |
@@ -187,6 +199,7 @@ python misplug.py cases/misplug-demo/pcb/base_pcb.epcb2@J3,J4 cases/a4988.csv --
 | MCU v2 · `--key-redundant` | 18 | 19 | 37 |
 | A4988 · 默认，没有方案（原接口） | 102 | 81 | 183 |
 | A4988 · `--key-redundant` | 43 | 59 | 102 |
+| MCU v3 · 默认，只剪空脚 J2.2、J2.9 / J1.1、J1.10 | 22 | 52 | 74 |
 
 主控板正面右移四格，防呆后仍有三对脚能对上，其中模块 J1.2 的 12V 会碰到底板 J2.9 的 STEP。扩展检查只支持与图纸坐标轴对齐、落在同一针距网格上的接口。正反两面均计算，针遇到堵孔则排除，未落入孔中的针按悬空处理，至少两对针孔接触。相同脚对集合只算一次。角度相对输入坐标，展开报告中的接法表可按朝向和定位脚对重现。模型没有计算外壳是否真的允许插入，计数也不代表损坏概率。
 
