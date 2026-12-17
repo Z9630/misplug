@@ -1,0 +1,21 @@
+# 每次推送和拉取请求都跑单元测试与离线验收，证据目录作为附件保留。
+# 真实嘉立创 EDA 验收需要本机客户端，不在这里跑，记录另存本机。
+name: 测试
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 单元测试
+        run: python -B -X utf8 test_misplug.py
+      - name: 离线验收
+        run: python -B -X utf8 verify_demo.py --out offline-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: offline-evidence
+          path: offline-evidence
