@@ -582,6 +582,106 @@ def test_command_line():
                 raise AssertionError(bad)
 
 
+def test_qwiic_reference_and_reverse_candidate():
+    code, text = run(str(CASES / 'qwiic.csv'), '--face', 'front', '--turn', '0', '--max-shift', '0')
+    reference, wrong = text.split('可能的插错方式', 1)
+    assert code == 1 and '4/4 脚对上' in reference and '请确认' not in reference, text
+    assert '1 种' in wrong and '[地没接上] 转 180°' in wrong, text
+
+
+def test_preflight_retries_only_explicit_timeouts():
+    import json
+    import subprocess
+
+    def reply(payload):
+        return subprocess.CompletedProcess([], 0 if payload['ok'] else 1, json.dumps(payload), '')
+
+    ready = reply({'ok': True, 'value': {'pcbs': ['board']}})
+    for first, retry in (
+        (reply({'ok': False, 'error': {'code': 'REQUEST_TIMEOUT', 'message': 'invoke timed out'}}), True),
+        (reply({'ok': False, 'error': 'REQUEST_TIMEOUT invoke timed out after 59750ms (budget 60000ms)'}), True),
+        (subprocess.TimeoutExpired('invoke', 90), True),
+        (reply({'ok': False, 'error': {'code': 'INVALID_SESSION', 'message': 'REQUEST_TIMEOUT'}}), False),
+        (reply({'ok': False, 'error': 'REQUEST_TIMEOUT_OTHER'}), False),
+        (subprocess.CompletedProcess([], 1, '', 'REQUEST_TIMEOUT'), False),
+    ):
+        with patch.dict(os.environ, LCEDA_PRO='mock'), patch.object(subprocess, 'run', side_effect=[first, ready]) as call:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                try:
+                    timing = misplug.check_session('session', ['board'])
+                except misplug.InputError as error:
+                    assert not retry and '只读预检失败' in str(error)
+                else:
+                    assert retry and timing['attempts'] == 2
+            assert call.call_count == (2 if retry else 1)
+            assert ('再检查一次' in output.getvalue()) == retry
+            assert all(c == call.call_args_list[0] for c in call.call_args_list)
+
+
+def test_drc_does_not_repeat_failed_preflight():
+    import json
+    import verify_demo
+
+    project = verify_demo.PROJECT / 'misplug-demo.eprj3'
+    boards = list(json.loads(project.read_text(encoding='utf-8'))['profile']['pcbs'])
+
+    def fake_lceda(*command):
+        if command[0] == 'open':
+            return {'sessionId': 'mock'}
+        if command[0] == 'invoke':
+            script = Path(command[command.index('--code-file') + 1]).name
+            calls.append(script)
+            if script == failure:
+                raise misplug.EdaTimeout('REQUEST_TIMEOUT')
+            return {'pcbs': boards}
+
+    for failure, expected in [('ready.js', ['ready.js'] * 2),
+                              ('verify_drc.js', ['ready.js', 'verify_drc.js'] * 2)]:
+        calls = []
+        with patch.object(misplug, 'lceda', fake_lceda), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                verify_demo.verify_drc(io.StringIO(), {})
+            except misplug.InputError as error:
+                assert 'REQUEST_TIMEOUT' in str(error)
+            else:
+                raise AssertionError(failure)
+        assert calls == expected, calls
+
+
+def test_publish_waits_only_for_windows_directory_lock():
+    from unittest.mock import Mock
+
+    busy = PermissionError('access denied')
+    busy.winerror = 5
+    with tempfile.TemporaryDirectory() as d, patch.object(misplug.time, 'sleep') as sleep, \
+            patch.object(misplug, 'lceda') as eda, contextlib.redirect_stdout(io.StringIO()):
+        out = Path(d) / 'result'
+        detached = Mock()
+        detached.rename.side_effect = [busy, None]
+        misplug.publish_detached(detached, out)
+        assert detached.rename.call_count == 2 and sleep.call_count == 1
+        for error, count in ((busy, 5), (PermissionError('other'), 1)):
+            detached.reset_mock()
+            detached.rename.side_effect = error
+            try:
+                misplug.publish_detached(detached, out)
+            except PermissionError as caught:
+                assert caught is error and detached.rename.call_count == count
+            else:
+                raise AssertionError(error)
+        # 等待期间若有人创建了目标目录，后续不能覆盖它。
+        detached.reset_mock()
+        detached.rename.side_effect = busy
+        sleep.side_effect = lambda _: out.mkdir()
+        try:
+            misplug.publish_detached(detached, out)
+        except misplug.InputError as error:
+            assert '已存在' in str(error) and detached.rename.call_count == 1
+        else:
+            raise AssertionError('目标目录被占用时仍继续发布')
+        eda.assert_not_called()
+
+
 def test_write_back_transaction():
     import json
 
@@ -605,8 +705,6 @@ def test_write_back_transaction():
         sources = [p.read_bytes() for p in boards]
         marks = [(p, {'J1': ['1']}) for p in boards]
         opened = None
-        closed = []
-        writes = []
 
         def fake_lceda(*command):
             nonlocal opened
@@ -618,10 +716,13 @@ def test_write_back_transaction():
             if command[0] != 'invoke':
                 return None
             if Path(command[command.index('--code-file') + 1]).name == 'ready.js':
-                if scenario == 'notready':
-                    raise misplug.InputError('REQUEST_TIMEOUT')
+                reads.append(command[2])
+                if scenario == 'notready' or (scenario == 'recover' and len(reads) == 1):
+                    raise misplug.EdaTimeout('REQUEST_TIMEOUT')
                 return {'pcbs': [] if scenario == 'wrongboard' else ['board']}
             writes.append(scenario)
+            if scenario == 'write-timeout':
+                raise misplug.EdaTimeout('写入超时')
             if scenario == 'invoke':
                 raise misplug.InputError('写入中途失败')
             properties = {'attrs': {misplug.KEY: '1'}}
@@ -634,29 +735,35 @@ def test_write_back_transaction():
 
         def finalize(stage, copied, changes):
             assert not out.exists()
-            assert set(copied) == set(boards)
+            assert set(copied) == {p for p, _ in selected}
             assert all(stage in path.parents and path.is_file() for path in copied.values())
             assert all(out in change['path'].parents and change['before'] == change['after'] == 0 for change in changes)
             if scenario == 'finalize':
                 raise misplug.InputError('复查失败')
 
-        for scenario, message in (('notready', '只读预检失败'), ('wrongboard', '预检未找到目标 PCB'),
-                                  ('invoke', '写入中途失败'), ('drc', 'DRC 违规增加'),
-                                  ('disk', '丝印未落盘'), ('finalize', '复查失败'), ('success', '')):
+        for scenario, message, preflights, write_count in (
+            ('recover', '', 2, 1), ('notready', '只读预检失败（第 2 次）', 2, 0),
+            ('wrongboard', '预检未找到目标 PCB', 1, 0), ('write-timeout', '写入超时', 1, 1),
+            ('invoke', '写入中途失败', 1, 1), ('drc', 'DRC 违规增加', 1, 1),
+            ('disk', '丝印未落盘', 1, 1), ('finalize', '复查失败', 2, 2), ('success', '', 2, 2),
+        ):
+            reads, writes, closed = [], [], []
+            selected = marks[:1] if scenario == 'recover' else marks
             out = workspace / scenario
             with patch.object(misplug, 'lceda', fake_lceda), contextlib.redirect_stdout(io.StringIO()):
                 try:
-                    published = misplug.write_back(out, marks, finalize=finalize)
+                    published = misplug.write_back(out, selected, finalize=finalize)
                 except misplug.InputError as error:
                     assert message and message in str(error) and not out.exists()
                 else:
                     assert not message
-                    assert [published[p].parent.parent.name for p in boards] == ['shared', 'shared-2']
+                    assert [published[p].parent.parent.name for p, _ in selected] == ['shared', 'shared-2'][:len(selected)]
                     assert all(p.exists() for p in published.values())
             assert not list(workspace.glob('.misplug-*'))
             assert [p.read_bytes() for p in boards] == sources
-        assert closed == ['mock'] * 9
-        assert writes == ['invoke', 'drc', 'disk', 'finalize', 'finalize', 'success', 'success']
+            assert reads == ['mock'] * preflights, scenario
+            assert writes == [scenario] * write_count, scenario
+            assert closed == ['mock'] * (2 if scenario in ('finalize', 'success') else 1), scenario
 
 
 if __name__ == '__main__':

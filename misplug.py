@@ -47,6 +47,10 @@ class InputError(Exception):
     pass
 
 
+class EdaTimeout(InputError):
+    """客户端明确返回请求超时，或本地等待客户端进程超时。"""
+
+
 # ---------- 读板 ----------
 
 def documents(text):
@@ -811,7 +815,7 @@ def lceda(*args):
     try:
         process = subprocess.run([exe, *args], capture_output=True, encoding='utf-8', errors='replace', timeout=timeout)
     except subprocess.TimeoutExpired as error:
-        raise InputError(f'嘉立创EDA {command} 等待 {timeout:g} 秒后超时') from error
+        raise EdaTimeout(f'嘉立创EDA {command} 等待 {timeout:g} 秒后超时') from error
     except OSError as error:
         raise InputError(f'无法启动嘉立创EDA {command}：{error}') from error
     for line in reversed(process.stdout.splitlines()):
@@ -824,7 +828,10 @@ def lceda(*args):
         if not isinstance(reply, dict) or type(reply.get('ok')) is not bool:
             continue
         if not reply['ok']:
-            raise InputError(f'嘉立创EDA {command} 报错：{reply.get("error")}')
+            detail = reply.get('error')
+            code = detail.get('code') if isinstance(detail, dict) else str(detail).partition(' ')[0]
+            error_type = EdaTimeout if code == 'REQUEST_TIMEOUT' else InputError
+            raise error_type(f'嘉立创EDA {command} 报错：{detail}')
         if process.returncode == 0:
             return reply.get('value')
         break
@@ -835,15 +842,20 @@ def lceda(*args):
 def check_session(session, expected_pcbs):
     """先确认临时会话真的载入了目标 PCB。此阶段只读，失败时不调用写入脚本。"""
     start = time.monotonic()
-    try:
-        result = lceda('invoke', '--session', session, '--code-file', str(Path(__file__).with_name('ready.js')),
-                       '--timeout', '60000')
-    except InputError as error:
-        raise InputError(f'工程只读预检失败，尚未执行本工程的写入：{error}') from error
+    for attempt in (1, 2):
+        try:
+            result = lceda('invoke', '--session', session, '--code-file', str(Path(__file__).with_name('ready.js')),
+                           '--timeout', '60000')
+            break
+        except InputError as error:
+            if attempt == 1 and isinstance(error, EdaTimeout):
+                print('  工程只读预检超时，在同一会话再检查一次，尚未写入本工程。', flush=True)
+                continue
+            raise InputError(f'工程只读预检失败（第 {attempt} 次），尚未执行本工程的写入：{error}') from error
     if not isinstance(result, dict) or not isinstance(result.get('pcbs'), list) or not expected_pcbs or not all(
             uuid in result['pcbs'] for uuid in expected_pcbs):
         raise InputError('工程只读预检未找到目标 PCB，尚未执行本工程的写入')
-    return {'elapsed_seconds': round(time.monotonic() - start, 2),
+    return {'attempts': attempt, 'elapsed_seconds': round(time.monotonic() - start, 2),
             'project_ms': result.get('projectMs'), 'tree_ms': result.get('treeMs')}
 
 
@@ -885,6 +897,21 @@ def verify_write_back(root, path, uuid, parts, result):
         if len(item['silk']) != len(item['nums']) or any(
                 pcb.get(('STRING', silk_id), {}).get('text') != 'KEY' for silk_id in item['silk']):
             raise InputError(f'PCB 防呆丝印未落盘：{path.name} {ref}')
+
+
+def publish_detached(detached, out):
+    """Windows 有时也会短暂占用刚复制的目录。只等目录释放，绝不重跑 EDA。"""
+    for delay in (0.1, 0.25, 0.5, 1, None):
+        if out.exists() or out.is_symlink():
+            raise InputError(f'{out} 已存在，为免覆盖请换个位置')
+        try:
+            detached.rename(out)
+            return
+        except PermissionError as error:
+            if getattr(error, 'winerror', None) not in (5, 32, 33) or delay is None:
+                raise
+            print(f'  发布副本目录受阻，{delay} 秒后再试重命名，不重复写入工程。', flush=True)
+            time.sleep(delay)
 
 
 def write_back(out, marks, *, finalize=None):
@@ -988,7 +1015,7 @@ def write_back(out, marks, *, finalize=None):
             # Windows 上 EDA 关闭会话后可能仍短暂占用工程目录。
             detached = Path(temp) / 'publish'
             shutil.copytree(stage, detached)
-            detached.rename(out)
+            publish_detached(detached, out)
 
     for change in changes:
         if change['before'] is not None:

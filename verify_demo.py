@@ -33,6 +33,10 @@ class VerificationError(Exception):
     pass
 
 
+class DrcTimeout(misplug.EdaTimeout):
+    """仅表示 verify_drc.js 超时，不包含打开、预检或关闭会话。"""
+
+
 def require(condition, message):
     if not condition:
         raise VerificationError(message)
@@ -60,6 +64,8 @@ def check_boards(log, timing):
             try:
                 rows = misplug.lceda('invoke', '--session', session, '--code-file', str(HERE / 'verify_drc.js'),
                                      '--timeout', '180000')
+            except misplug.EdaTimeout as error:
+                raise DrcTimeout(str(error)) from error
             finally:
                 timing['drc_seconds'] = round(time.monotonic() - start, 2)
             print('DRC', json.dumps(rows, ensure_ascii=False), file=log, flush=True)
@@ -81,8 +87,8 @@ def verify_drc(log, summary):
             summary.setdefault('eda_timings', []).append(timing)
             rows = check_boards(log, timing)
             break
-        except misplug.InputError as error:
-            if attempt or 'REQUEST_TIMEOUT' not in str(error):
+        except DrcTimeout as error:
+            if attempt:
                 raise
             # 仅读取一次性副本，原会话已经关闭。另建工程与会话，保留首次失败详情。
             summary['drc_first_timeout'] = str(error)
